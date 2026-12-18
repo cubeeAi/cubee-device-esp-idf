@@ -82,13 +82,16 @@ static bool parse_deadline(const cJSON *item, int64_t *deadline)
 }
 
 /** @brief 解码平台的原始清单并验证 DER ECDSA 签名；仅接受预置信任 SPKI 的 P-256 公钥。 */
-static cJSON *verify_manifest(const cubee_ota_plan_t *plan, const char *pem, const char **message)
+static cJSON *verify_manifest(const cubee_ota_plan_t *plan, const char *pem,
+                              const char *encoded, const char *sig, const char **message)
 {
     *message = "OTA 签名无效";
     if (pem == NULL || pem[0] == '\0') { *message = "尚未配置 OTA 信任公钥"; return NULL; }
     mbedtls_pk_context key; mbedtls_pk_init(&key);
     unsigned char der[256], digest[32], signature[96];
-    unsigned char *payload = calloc(CUBEE_OTA_PAYLOAD_BYTES + 1, 1);
+    // 已检查编码长度上限，解码后的数据不长于输入。后续按实际字节数验签和解析。
+    const size_t capacity = strlen(encoded);
+    unsigned char *payload = malloc(capacity);
     cJSON *manifest = NULL; size_t payload_length = 0, signature_length = 0;
     if (payload == NULL) { *message = "OTA 验签内存不足"; goto cleanup; }
     if (mbedtls_pk_parse_public_key(&key, (const unsigned char *)pem, strlen(pem) + 1) != 0 ||
@@ -100,10 +103,9 @@ static cJSON *verify_manifest(const cubee_ota_plan_t *plan, const char *pem, con
     if (der_length <= 0 || mbedtls_sha256(der + sizeof(der) - der_length, (size_t)der_length, digest, 0) != 0) goto cleanup;
     hex_digest(digest, key_id);
     if (strcmp(plan->signing_key_id, key_id) != 0) { *message = "OTA signingKeyId 不属于预置信任公钥"; goto cleanup; }
-    if (mbedtls_base64_decode(payload, CUBEE_OTA_PAYLOAD_BYTES, &payload_length,
-                              (const unsigned char *)plan->signing_payload, strlen(plan->signing_payload)) != 0 || payload_length == 0 ||
+    if (mbedtls_base64_decode(payload, capacity, &payload_length, (const unsigned char *)encoded, capacity) != 0 || payload_length == 0 ||
         mbedtls_base64_decode(signature, sizeof(signature), &signature_length,
-                              (const unsigned char *)plan->signature, strlen(plan->signature)) != 0 || signature_length == 0 ||
+                              (const unsigned char *)sig, strlen(sig)) != 0 || signature_length == 0 ||
         mbedtls_sha256(payload, payload_length, digest, 0) != 0 ||
         mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, digest, sizeof(digest), signature, signature_length) != 0) goto cleanup;
     manifest = cubee_ota_json_parse((const char *)payload, payload_length);
@@ -153,14 +155,14 @@ static bool check_manifest(const cubee_ota_config_t *config, const cJSON *manife
     return true;
 }
 
-/** @brief 将完整 OTA v1 命令转为安全的单模块升降级计划；所有检查在擦写目标槽位之前完成。 */
-bool cubee_ota_verify_command(const char *command, size_t length, const cubee_ota_config_t *config,
+// 工作任务完成严格解析和临时扩展清理后直接借用该树，避免预检时重复复制整份命令。
+bool cubee_ota_verify_parsed(const cJSON *root, const cubee_ota_config_t *config,
                                    const char *current_version, const char *current_sha256, int64_t now_seconds,
                                    cubee_ota_plan_t *plan, const char **code, const char **message)
 {
     *code = "BAD_PAYLOAD"; *message = "OTA 命令字段非法";
     memset(plan, 0, sizeof(*plan));
-    cJSON *root = cubee_ota_json_parse(command, length), *manifest = NULL;
+    cJSON *manifest = NULL;
     bool valid = false; int64_t number;
     const cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
     const cJSON *modules = cJSON_GetObjectItemCaseSensitive(payload, "modules");
@@ -191,12 +193,15 @@ bool cubee_ota_verify_command(const char *command, size_t length, const cubee_ot
         !read_number(module, "sequenceNo", 0, INT32_MAX, &number) ||
         !cubee_ota_json_integer(module, "fileSize", 1, config->slot_limit, &number)) goto cleanup;
     plan->file_size = (uint32_t)number;
+    // 签名字段只在本次校验期间使用，plan 不保留任何指向命令树的指针。
+    const char *encoded = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(module, "signingPayload"));
+    const char *sig = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(module, "signature"));
     if (!copy_text(module, "fromVersion", plan->from_version, sizeof(plan->from_version)) ||
         !copy_text(module, "targetVersion", plan->target_version, sizeof(plan->target_version)) ||
         !copy_digest(module, "sha256", plan->sha256) || !copy_digest(module, "signingKeyId", plan->signing_key_id) ||
         !copy_text(module, "downloadUrl", plan->download_url, sizeof(plan->download_url)) ||
-        !copy_text(module, "signingPayload", plan->signing_payload, sizeof(plan->signing_payload)) ||
-        !copy_text(module, "signature", plan->signature, sizeof(plan->signature))) goto cleanup;
+        !encoded || !*encoded || strlen(encoded) > CUBEE_OTA_PAYLOAD_BYTES ||
+        !sig || !*sig || strlen(sig) > 128) goto cleanup;
     if (strlen(plan->target_version) >= 32) { *message = "目标版本超出 ESP-IDF 镜像版本字段容量"; goto cleanup; }
     const cJSON *source_sha = cJSON_GetObjectItemCaseSensitive(module, "fromSha256");
     if (source_sha != NULL && !cJSON_IsNull(source_sha) && !(cJSON_IsString(source_sha) && source_sha->valuestring[0] == '\0')) {
@@ -228,9 +233,20 @@ bool cubee_ota_verify_command(const char *command, size_t length, const cubee_ot
         *code = "SAFETY_LIMIT"; *message = "UTC 未校准或任务截止时间已过"; goto cleanup;
     }
     *code = "SAFETY_LIMIT";
-    manifest = verify_manifest(plan, config->public_key_pem, message);
+    manifest = verify_manifest(plan, config->public_key_pem, encoded, sig, message);
     if (manifest == NULL || !check_manifest(config, manifest, plan, code, message)) goto cleanup;
     valid = true; *code = "ACCEPTED"; *message = "OTA 预检通过";
 cleanup:
-    cJSON_Delete(manifest); cJSON_Delete(root); return valid;
+    cJSON_Delete(manifest); return valid;
+}
+
+/** @brief 将完整 OTA v1 命令转为安全的单模块升降级计划；所有检查在擦写目标槽位之前完成。 */
+bool cubee_ota_verify_command(const char *command, size_t length, const cubee_ota_config_t *config,
+                                   const char *current_version, const char *current_sha256, int64_t now_seconds,
+                                   cubee_ota_plan_t *plan, const char **code, const char **message)
+{
+    cJSON *root = cubee_ota_json_parse(command, length);
+    bool valid = cubee_ota_verify_parsed(root, config, current_version, current_sha256, now_seconds, plan, code, message);
+    cJSON_Delete(root);
+    return valid;
 }

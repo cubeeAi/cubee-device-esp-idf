@@ -1,4 +1,4 @@
-version: "0.2.1"
+version: "0.3.0"
 description: "Cubee device protocol core and network recovery for ESP-IDF"
 targets:
   - esp32c3

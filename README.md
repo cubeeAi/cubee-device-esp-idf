@@ -1,6 +1,6 @@
 # Cubee ESP32 设备接入 SDK
 
-`cubee_device` **v0.2.1** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
+`cubee_device` **v0.3.0** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
 
 这一版供已有 MQTT 客户端的产品接入。SDK 处理重连决策、双订阅状态、组包、命令校验分派、有限去重及两阶段回执。产品继续管理 Wi-Fi、出厂身份、TLS、MQTT 客户端、物模型、属性发送与配置请求。示例通过本地事件演示交接，不建立网络连接，不操作硬件。
 
@@ -13,6 +13,13 @@
 | 签名升级、进度与回滚 | `cubee_ota` | [专项路由与互斥](examples/optional/main/main.c) |
 | 掉线原因与恢复事件 | `cubee_net_diag` | [网络诊断 API](components/cubee_net_diag/include/cubee_net_diag.h) |
 | 热点配网、试连和保存 | `cubee_provisioning` | [配网 API](components/cubee_provisioning/include/cubee_provisioning.h) · [离线页面](components/cubee_provisioning/cubee_setup.html) |
+
+### 从 v0.2.1 升级
+
+本版优化可选的 `cubee_ota`。五个组件统一固定到 `v0.3.0`，已有的公开接口、分区表和格式 1 记录保持兼容。只接入普通控制的产品无需增加 OTA 依赖，桌宠的低延迟配置保持不变。
+
+- 任务结算后释放完整记录，重连时使用已冻结的终态。**恢复或接单时需能分配 20,032 字节连续堆内存**。请在产品实际网络、显示和业务负载下检查可用最大连续块。
+- 中间进度的出队确认随下一份快照写入。此间掉电会按原身份补发最近一条进度，接单和切换启动槽前仍有独立的持久化检查。详细数据和验证范围见[存储与内存](docs/optional.md#存储与内存)。
 
 ### 从 v0.2.0 升级
 
@@ -29,7 +36,7 @@ dependencies:
   cubee_device:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_device
-    version: "v0.2.1"
+    version: "v0.3.0"
 ```
 
 执行 `idf.py reconfigure`，核对组件解析版本和来源，并按消费项目规则保存求解器生成的 `dependencies.lock`。[Git 依赖语法](https://docs.espressif.com/projects/idf-component-manager/en/latest/reference/manifest_file.html#git-dependencies)支持固定 tag。仓库内的[纯 C 示例](examples/command/main/main.c)通过相对路径加载同一组件，适用于尚未发布的本地开发。
@@ -62,7 +69,7 @@ dependencies:
 4. 普通断线保留缓存，ESP-MQTT 负责已有 outbox 的重传。只有原客户端发件箱已确定销毁时才调用 `cubee_device_outbox_lost`，同时清理旧票据映射。恢复后 `poll` 按原业务身份、时间与序号先补未确认的接单，再补终态。传输确认不能代替执行结果。
 5. 专项接管路由先按 type 分流，避免同名回执跨路由重放。普通命令去重键为本机 `reqId`。预留或发送中的重投返回 `CUBEE_AGAIN`，不抢先宣告接单。已有结果的重投保持同一回执。收到 `CUBEE_FULL` 或传输失败不能忙等，留待容量恢复。记录淘汰或重启后不保证去重。
 
-| 限制 | v0.2.1 行为 |
+| 限制 | v0.3.0 行为 |
 | --- | --- |
 | 命令路由 | 最多 16 个，type 最多 64 字节，重复注册失败 |
 | 接收 | 单条 8192 字节，Topic 最多 256 字节，只接受本机两条精确路径；断线和坏片重置半包 |
@@ -96,6 +103,11 @@ tests/run.sh
 tests/run.sh --sanitize
 python tests/run_ota_tests.py --idf-path "$IDF_PATH" --optimize-size
 CUBEE_SANITIZE=1 python tests/run_ota_tests.py --idf-path "$IDF_PATH"
+
+# 使用本地历史提交导出旧版源码，双向验证原始记录。仅需已取回 v0.2.1 的 SDK 仓库。
+mkdir -p build/compat-v021
+git archive v0.2.1 components/cubee_ota components/cubee_version tests/ota | tar -x -C build/compat-v021
+python tests/run_ota_tests.py --idf-path "$IDF_PATH" --optimize-size --compat-sdk build/compat-v021
 
 # 也可切换到 examples/optional，按相同期望构建带四项可选能力的示例。
 cd examples/command

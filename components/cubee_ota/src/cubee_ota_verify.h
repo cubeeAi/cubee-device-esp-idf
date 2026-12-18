@@ -19,6 +19,10 @@ extern "C" {
 bool cubee_ota_verify_command(const char *command, size_t length, const cubee_ota_config_t *config,
                                    const char *current_version, const char *current_sha256, int64_t now_seconds,
                                    cubee_ota_plan_t *plan, const char **code, const char **message);
+// 仅限已通过 cubee_ota_json_parse 的命令树。调用方持有 root，返回后可立即释放。
+bool cubee_ota_verify_parsed(const cJSON *root, const cubee_ota_config_t *config,
+                                   const char *current_version, const char *current_sha256, int64_t now_seconds,
+                                   cubee_ota_plan_t *plan, const char **code, const char **message);
 #ifdef __cplusplus
 }
 #endif

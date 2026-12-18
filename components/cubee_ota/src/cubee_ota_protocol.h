@@ -18,7 +18,7 @@ extern "C" {
 /** @brief 主固件允许的主动安装方向；同版本重刷和启动失败回退不作为安装命令。 */
 typedef enum { CUBEE_OTA_UPGRADE, CUBEE_OTA_DOWNGRADE } cubee_ota_operation_t;
 
-/** @brief 单模块 OTA 的已验证计划；整数身份不经过浮点转换，签名清单保留原始字节。 */
+/** @brief 单模块 OTA 的已验证计划；整数身份不经过浮点转换，签名原文只在验签时借用，不随计划驻留。 */
 typedef struct {
     char req_id[128];
     int64_t task_id;
@@ -36,8 +36,6 @@ typedef struct {
     char sha256[65];
     char download_url[CUBEE_OTA_URL_BYTES + 1];
     char signing_key_id[65];
-    char signing_payload[CUBEE_OTA_PAYLOAD_BYTES + 1];
-    char signature[129];
 } cubee_ota_plan_t;
 
 /** @brief 严格解析 JSON 并保留数字原始文本；拒绝重复键、嵌入 NUL 和超深结构，返回值由调用方释放。 */

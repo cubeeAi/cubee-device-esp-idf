@@ -7,13 +7,20 @@
 #include "ota_test_platform.h"
 
 #include "cubee_ota_key.h"
+// 只对 OTA 工作任务的指定大小注入分配失败，保留 cJSON 和验签的真实分配行为。
+static size_t fail_allocation;
+static void *test_malloc(size_t bytes) { return bytes == fail_allocation ? NULL : malloc(bytes); }
+#define malloc test_malloc
 #include "../../components/cubee_ota/src/cubee_ota.c"
+#undef malloc
 
 /** @brief 模拟有限 FreeRTOS 发布确认队列，不使用真实网络决定测试结果。 */
 struct ota_test_queue { unsigned count; unsigned capacity, size; unsigned char items[]; };
 /** @brief HTTP 替身只跟踪已读取字节，返回可重复计算摘要的测试固件。 */
 struct ota_test_http { unsigned offset; };
 static ota_record_t stored_record;
+static unsigned record_reads, fail_commit_at;
+static size_t stored_bytes;
 static bool record_exists, commit_failure, connected = true, corrupt_body;
 static unsigned commits, publish_count, write_count, activate_count, restart_count, valid_count, snapshot_count;
 static int http_status = 200, active_slot, boot_slot;
@@ -42,11 +49,28 @@ esp_err_t nvs_open_from_partition(const char *partition, const char *name, int m
 /** @brief 初始化状态分区时不自动擦除。 */
 esp_err_t nvs_flash_init_partition(const char *partition) { assert(strcmp(partition, "ota_state") == 0); return ESP_OK; }
 /** @brief 加载真实固件结构的持久化快照。 */
-esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t *size) { assert(handle == 2 && strcmp(key, "execution") == 0 && *size == sizeof(stored_record)); if (!record_exists) return ESP_ERR_NVS_NOT_FOUND; memcpy(value, &stored_record, *size); return ESP_OK; }
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t *size)
+{
+    assert(handle == 2 && !strcmp(key, "execution"));
+    if (!record_exists) return ESP_ERR_NVS_NOT_FOUND;
+    if (value) {
+        ++record_reads;
+        assert(*size >= sizeof(stored_record));
+        memcpy(value, &stored_record, sizeof(stored_record));
+    }
+    *size = stored_bytes;
+    return ESP_OK;
+}
 /** @brief 保存上下文，允许注入 NVS 写入失败。 */
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t size) { assert(handle == 2 && strcmp(key, "execution") == 0 && size == sizeof(stored_record)); if (commit_failure) return ESP_FAIL; memcpy(&stored_record, value, size); record_exists = true; return ESP_OK; }
 /** @brief 模拟提交与故障，统计接单之前的持久化动作。 */
-esp_err_t nvs_commit(nvs_handle_t handle) { (void)handle; if (commit_failure) return ESP_FAIL; ++commits; return ESP_OK; }
+esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    // 模拟 set_blob 已可读，但提交返回失败。不能假设错误一定意味着旧值仍在。
+    assert(handle == 2);
+    if (commit_failure || ++commits == fail_commit_at) return ESP_FAIL;
+    return ESP_OK;
+}
 /** @brief 测试存储无需真实关闭资源。 */
 void nvs_close(nvs_handle_t handle) { (void)handle; }
 // 两条有限队列分别保存原文所有权和带代次的回执。
@@ -136,7 +160,7 @@ int esp_reset_reason(void) { return ESP_RST_POWERON; }
 /** @brief 记录重启请求，测试接着模拟新固件或旧槽位的下一次启动。 */
 void esp_restart(void)
 {
-    assert(!g_requests->count && !cubee_ota_submit(g_ota.command, strlen(g_ota.command)));
+    assert(!g_requests->count && !cubee_ota_submit(g_ota->command, strlen(g_ota->command)));
     ++restart_count;
 }
 /** @brief HTTPS 证书包替身。 */
@@ -198,20 +222,31 @@ static const cubee_ota_config_t config = {
 };
 
 /** @brief 清除 RAM 模拟真实重启；持久化任务与设备身份保持原值。 */
-static void reboot_ram(void)
+static bool try_reboot(void)
 {
     vSemaphoreDelete(g_submit_gate);
-    free(g_requests); free(g_publish_acks); g_requests = NULL; g_publish_acks = NULL;
+    free(g_requests); free(g_publish_acks);
+    g_submit_gate = NULL; g_requests = NULL; g_publish_acks = NULL;
     g_reserved = false;
     g_acceptance = (receipt_t){0};
-    memset(&g_ota, 0, sizeof(g_ota)); g_ota_ready = false; g_ota_busy = false; g_storage_failed = false;
+    free(g_ota); g_ota = NULL; g_ota_ready = false; g_ota_busy = false; g_storage_failed = false;
     g_version_pending = false; g_replay_terminal = false;
     memset(g_recovery_status, 0, sizeof(g_recovery_status)); g_recovery_error = NULL; g_recovery_message = NULL;
-    assert(cubee_ota_init(&config));
+    if (cubee_ota_init(&config)) return true;
+    // init 失败已释放启动资源，下一轮模拟重启不能重复释放。
+    g_submit_gate = NULL; g_requests = NULL; g_publish_acks = NULL;
+    return false;
+}
+
+static void reboot_ram(void)
+{
+    assert(try_reboot());
 }
 /** @brief 重置每组测试，并保留已迁移的设备身份。 */
 static void reset_case(void)
 {
+    record_reads = fail_commit_at = fail_allocation = 0;
+    stored_bytes = sizeof(stored_record);
     hold_version = false;
     during_write = during_reboot = NULL;
     final_reply_tracked = false;
@@ -233,14 +268,14 @@ static char *load_command(const char *directory, const char *name)
 /** @brief 检查最近终态事件，避免把 ACCEPTED 或重启请求当成成功。 */
 static void expect_terminal(const char *status)
 {
-    cJSON *event = cubee_ota_json_parse(g_ota.terminal_event, strlen(g_ota.terminal_event)); assert(event);
+    cJSON *event = cubee_ota_json_parse(g_ota->terminal_event, strlen(g_ota->terminal_event)); assert(event);
     cJSON *params = cJSON_GetObjectItemCaseSensitive(event, "params");
     cJSON *module = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(params, "modules"), 0);
     assert(strcmp(cJSON_GetObjectItemCaseSensitive(module, "status")->valuestring, status) == 0);
     int64_t package_id;
-    assert(cubee_ota_json_integer(module, "packageId", g_ota.package_id, g_ota.package_id, &package_id));
-    assert(cubee_ota_json_integer(params, "taskId", g_ota.task_id, g_ota.task_id, &package_id));
-    assert(cubee_ota_json_integer(params, "deviceTaskId", g_ota.device_task_id, g_ota.device_task_id, &package_id));
+    assert(cubee_ota_json_integer(module, "packageId", g_ota->package_id, g_ota->package_id, &package_id));
+    assert(cubee_ota_json_integer(params, "taskId", g_ota->task_id, g_ota->task_id, &package_id));
+    assert(cubee_ota_json_integer(params, "deviceTaskId", g_ota->device_task_id, g_ota->device_task_id, &package_id));
     cJSON_Delete(event);
 }
 /** @brief 验证接单、重复命令、真实安装和新固件启动确认的完整路径。 */
@@ -249,33 +284,33 @@ static void test_upgrade_and_recovery(const char *command)
     reset_case(); receive_command(command, strlen(command)); assert(g_ota_busy && commits > 0 && write_count == 0);
     char accepted[512]; strcpy(accepted, messages[0]);
     ++utc_seconds_test; receive_command(command, strlen(command)); assert(strcmp(accepted, messages[1]) == 0);
-    execute_install(); assert(activate_count == 1 && restart_count == 1 && boot_slot == 1 && g_ota.phase == OTA_REBOOTING && g_ota.terminal_event[0] == '\0');
-    uint32_t before_seq = g_ota.event_seq;
+    execute_install(); assert(activate_count == 1 && restart_count == 1 && boot_slot == 1 && g_ota->phase == OTA_REBOOTING && g_ota->terminal_event[0] == '\0');
+    uint32_t before_seq = g_ota->event_seq;
     active_slot = 1; image_states[1] = ESP_OTA_IMG_PENDING_VERIFY; reboot_ram();
     assert(strcmp(g_recovery_status, "SUCCESS") == 0 && valid_count == 1 && !cubee_ota_version_report_ready());
     complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message);
-    assert(g_ota.event_seq > before_seq && g_ota.progress == 100); expect_terminal("SUCCESS");
+    assert(g_ota->event_seq > before_seq && g_ota->progress == 100); expect_terminal("SUCCESS");
     unsigned previous_writes = write_count; utc_seconds_test += 1000;
-    receive_command(command, strlen(command)); assert(write_count == previous_writes && g_ota.phase == OTA_TERMINAL);
+    receive_command(command, strlen(command)); assert(write_count == previous_writes && stored_record.phase == OTA_TERMINAL);
     puts("PASS: saved acceptance, deduplication, installation and boot confirmation");
 }
 /** @brief 验证 bootloader 回退后报告真实旧版本，序号和进度跨重启不倒退。 */
 static void test_rollback(const char *command)
 {
     reset_case(); receive_command(command, strlen(command)); execute_install();
-    uint32_t before_seq = g_ota.event_seq; image_states[1] = ESP_OTA_IMG_ABORTED; reboot_ram();
+    uint32_t before_seq = g_ota->event_seq; image_states[1] = ESP_OTA_IMG_ABORTED; reboot_ram();
     assert(strcmp(g_recovery_status, "ROLLED_BACK") == 0 && strcmp(g_version.version, "1.2.0") == 0);
     complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message);
-    assert(g_ota.event_seq == before_seq + 2 && g_ota.progress == 90); expect_terminal("ROLLED_BACK");
+    assert(g_ota->event_seq == before_seq + 2 && g_ota->progress == 90); expect_terminal("ROLLED_BACK");
     puts("PASS: actual old-slot rollback and monotonic recovery reports");
 }
 /** @brief 摘要不符、URL 失效和上下文写入失败均不得激活目标固件。 */
 static void test_failures(const char *command)
 {
     reset_case(); corrupt_body = true; receive_command(command, strlen(command)); execute_install();
-    assert(activate_count == 0 && restart_count == 0 && active_slot == 0); expect_terminal("FAILED"); assert(strstr(g_ota.terminal_event, "SHA256_MISMATCH"));
+    assert(activate_count == 0 && restart_count == 0 && active_slot == 0); expect_terminal("FAILED"); assert(strstr(g_ota->terminal_event, "SHA256_MISMATCH"));
     reset_case(); http_status = 403; receive_command(command, strlen(command)); execute_install();
-    assert(write_count == 0 && activate_count == 0); expect_terminal("FAILED"); assert(strstr(g_ota.terminal_event, "DOWNLOAD_URL_EXPIRED"));
+    assert(write_count == 0 && activate_count == 0); expect_terminal("FAILED"); assert(strstr(g_ota->terminal_event, "DOWNLOAD_URL_EXPIRED"));
     reset_case(); commit_failure = true; receive_command(command, strlen(command));
     assert(g_storage_failed && !record_exists && write_count == 0 && activate_count == 0);
     puts("PASS: corrupt download, expired URL and persistence failure keep old app");
@@ -284,12 +319,12 @@ static void test_failures(const char *command)
 static void test_interruption_and_outbox(const char *command)
 {
     reset_case(); receive_command(command, strlen(command));
-    g_ota.phase = OTA_DOWNLOADING; assert(queue_report("DOWNLOADING", 20, NULL, NULL));
-    char pending[OTA_EVENT_BYTES]; strcpy(pending, g_ota.events[0]);
-    connected = false; assert(!drain_reports(monotonic_ms + 1000)); assert(strcmp(pending, g_ota.events[0]) == 0);
+    g_ota->phase = OTA_DOWNLOADING; assert(queue_report("DOWNLOADING", 20, NULL, NULL));
+    char pending[OTA_EVENT_BYTES]; strcpy(pending, g_ota->events[0]);
+    connected = false; assert(!drain_reports(monotonic_ms + 1000)); assert(strcmp(pending, g_ota->events[0]) == 0);
     connected = true; reboot_ram(); assert(strcmp(g_recovery_status, "FAILED") == 0);
-    complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message); expect_terminal("FAILED"); assert(g_ota.progress == 20);
-    assert(drain_reports(monotonic_ms + 1000) && g_ota.event_count == 0 && strcmp(pending, messages[publish_count - 2]) == 0);
+    complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message); expect_terminal("FAILED"); assert(g_ota->progress == 20);
+    assert(drain_reports(monotonic_ms + 1000) && g_ota->event_count == 0 && strcmp(pending, messages[publish_count - 2]) == 0);
     puts("PASS: interrupted update recovery and stable offline event replay");
 }
 /** @brief 验证刷新 URL 和请求身份不产生新 worker，冲突计划及过期预算不允许开始擦写。 */
@@ -304,12 +339,12 @@ static void test_redelivery_and_budget(const char *command)
     cJSON_DeleteItemFromObjectCaseSensitive(module, "downloadUrl"); cJSON_AddStringToObject(module, "downloadUrl", "https://example.invalid/refreshed.bin");
     char *refreshed = cJSON_PrintUnformatted(root); assert(refreshed);
     receive_command(refreshed, strlen(refreshed));
-    assert(g_ota.phase == OTA_QUEUED && write_count == 0 && strcmp(g_ota.req_id, "new-\"request") == 0);
+    assert(g_ota->phase == OTA_QUEUED && write_count == 0 && strcmp(g_ota->req_id, "new-\"request") == 0);
     cJSON *ack = cJSON_Parse(messages[publish_count - 1]); assert(ack && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ack, "ok"))); cJSON_Delete(ack);
-    uint32_t attempt = g_ota.attempt;
+    uint32_t attempt = g_ota->attempt;
     cJSON_DeleteItemFromObjectCaseSensitive(module, "sha256"); cJSON_AddStringToObject(module, "sha256", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
     char *conflict = cJSON_PrintUnformatted(root); receive_command(conflict, strlen(conflict));
-    assert(g_ota.attempt == attempt && write_count == 0 && strcmp(g_ota.command, refreshed) == 0);
+    assert(g_ota->attempt == attempt && write_count == 0 && strcmp(g_ota->command, refreshed) == 0);
     cJSON_free(conflict); cJSON_free(refreshed); cJSON_Delete(root);
     utc_seconds_test += 601; execute_install(); assert(write_count == 0 && activate_count == 0); expect_terminal("FAILED");
     puts("PASS: URL/request rebinding, escaped ACK, conflict rejection and saved timeout budget");
@@ -328,13 +363,13 @@ static void test_boot_failure(const char *command)
 static void test_downgrade_and_recovery(const char *command)
 {
     reset_case(); active_slot = boot_slot = 1; http_body = 'B'; reboot_ram();
-    receive_command(command, strlen(command)); assert(g_ota_busy && write_count == 0 && g_ota.phase == OTA_QUEUED);
-    assert(strcmp(g_ota.source_version, "1.2.1") == 0 && strcmp(g_ota.target_version, "1.2.0") == 0);
+    receive_command(command, strlen(command)); assert(g_ota_busy && write_count == 0 && g_ota->phase == OTA_QUEUED);
+    assert(strcmp(g_ota->source_version, "1.2.1") == 0 && strcmp(g_ota->target_version, "1.2.0") == 0);
     receive_command(command, strlen(command)); assert(write_count == 0);
     execute_install(); assert(activate_count == 1 && restart_count == 1 && boot_slot == 0 && active_slot == 1);
     active_slot = 0; image_states[0] = ESP_OTA_IMG_PENDING_VERIFY; reboot_ram();
     assert(strcmp(g_recovery_status, "SUCCESS") == 0 && strcmp(g_version.version, "1.2.0") == 0 && valid_count == 1);
-    assert(strcmp(g_version.sha256, g_ota.target_sha) == 0 && stored_record.format == 1);
+    assert(strcmp(g_version.sha256, g_ota->target_sha) == 0 && stored_record.format == 1);
     assert(complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message)); expect_terminal("SUCCESS");
     receive_command(command, strlen(command)); assert(activate_count == 1 && restart_count == 1);
     puts("PASS: signed downgrade, inactive-slot install, deduplication and lower-version boot confirmation");
@@ -351,7 +386,7 @@ static void test_downgrade_failures(const char *command)
     reset_case(); active_slot = boot_slot = 1; http_body = 'B'; corrupt_body = true; reboot_ram();
     receive_command(command, strlen(command)); execute_install();
     assert(activate_count == 0 && restart_count == 0 && active_slot == 1); expect_terminal("FAILED");
-    assert(strstr(g_ota.terminal_event, "SHA256_MISMATCH"));
+    assert(strstr(g_ota->terminal_event, "SHA256_MISMATCH"));
     reset_case(); active_slot = boot_slot = 1; http_body = 'B'; reboot_ram();
     receive_command(command, strlen(command)); reboot_ram();
     assert(strcmp(g_recovery_status, "FAILED") == 0 && strcmp(g_version.version, "1.2.1") == 0 && write_count == 0);
@@ -383,7 +418,7 @@ static void test_ab_cycles(const char *upgrade, const char *downgrade)
         assert(cubee_ota_json_add_integer(payload, "deviceTaskId", 9007199254740995LL + step));
         char *command = cJSON_PrintUnformatted(root); assert(command);
         http_body = step % 2 == 0 ? 'A' : 'B';
-        receive_command(command, strlen(command)); assert(g_ota_busy && g_ota.phase == OTA_QUEUED);
+        receive_command(command, strlen(command)); assert(g_ota_busy && g_ota->phase == OTA_QUEUED);
         int source_slot = active_slot;
         execute_install(); assert(boot_slot == 1 - source_slot && restart_count == (unsigned)step + 1);
         active_slot = boot_slot; image_states[active_slot] = ESP_OTA_IMG_PENDING_VERIFY; reboot_ram();
@@ -392,7 +427,7 @@ static void test_ab_cycles(const char *upgrade, const char *downgrade)
         assert(complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message)); expect_terminal("SUCCESS");
         assert(drain_reports(monotonic_ms + 5000));
         assert(wait_published(publish_version(), monotonic_ms + 5000)); g_version_pending = false;
-        assert(!g_ota_busy && !g_ota.event_count && strcmp(g_config.device_id, "test-device") == 0);
+        assert(!g_ota_busy && !g_ota->event_count && strcmp(g_config.device_id, "test-device") == 0);
         cJSON_free(command); cJSON_Delete(root); ++utc_seconds_test;
     }
     assert(activate_count == 4 && valid_count == 4 && active_slot == 0);
@@ -591,10 +626,172 @@ static void test_version_does_not_block(const char *command)
     puts("PASS: delayed initial version PUBACK does not block admission");
 }
 
+// 同一份 100000 字节固件、相同的下载分块和报告次数下，对比格式 1 的整条提交。
+// 只统计传给 NVS 的有效载荷，不把它当作物理擦写次数或 Flash 寿命。
+static void test_storage_budget(const char *command)
+{
+    reset_case();
+    receive_command(command, strlen(command));
+    execute_install();
+    assert(activate_count == 1 && restart_count == 1);
+    assert(stored_record.format == 1 && stored_record.phase == OTA_REBOOTING);
+    assert(stored_record.event_count == 0 && stored_record.event_seq == 6);
+    active_slot = 1;
+    image_states[1] = ESP_OTA_IMG_PENDING_VERIFY;
+    reboot_ram();
+    run_worker();
+    assert(stored_record.phase == OTA_TERMINAL && !stored_record.event_count);
+    assert(stored_record.event_seq == 7 && cubee_ota_version_report_ready());
+    assert(publish_count == 9 && strstr(messages[7], "SUCCESS") && strstr(messages[8], "versionInfo"));
+    assert(sizeof(stored_record) == 20032 && commits <= 10);
+    assert(sizeof(cubee_ota_plan_t) <= 3072);
+    printf("PASS: storage %u commits, %zu NVS bytes, %zu plan bytes\n",
+           commits, commits * sizeof(stored_record), sizeof(cubee_ota_plan_t));
+}
+
+// 在中间阶段 PUBACK 已返回、下一份快照尚未写入时模拟断电。
+// 原报告必须逐字节重放，之后只补中断终态和真实版本，禁止继续擦写或重复接单。
+static void test_checkpoint_power_cut(const char *command)
+{
+    const ota_phase_t phases[] = {OTA_DOWNLOADING, OTA_VERIFYING, OTA_INSTALLING};
+    const char *names[] = {"DOWNLOADING", "VERIFYING", "INSTALLING"};
+    const unsigned progress[] = {20, 70, 80};
+    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); ++i) {
+        reset_case();
+        receive_command(command, strlen(command));
+        assert(wait_published(g_acceptance, monotonic_ms + 1000));
+        assert(enter_phase(phases[i], names[i], progress[i], monotonic_ms + 1000));
+        assert(!g_ota->event_count && stored_record.event_count == 1 && commits == 2);
+        assert(!strcmp(messages[1], stored_record.events[0]));
+        reboot_ram();
+        run_worker();
+        assert(!strcmp(messages[2], messages[1]) && strstr(messages[3], "INTERRUPTED"));
+        assert(strstr(messages[4], "versionInfo") && stored_record.event_seq == 2);
+        assert(stored_record.phase == OTA_TERMINAL && !stored_record.event_count);
+        assert(!write_count && !activate_count && !restart_count && !g_ota);
+    }
+    // 包括 REBOOTING 进度与其确认的任一提交失败都不能切换槽位，禁止追加覆盖。
+    for (unsigned step = 1; step <= 8; ++step) {
+        reset_case();
+        fail_commit_at = step;
+        receive_command(command, strlen(command));
+        if (!g_storage_failed) execute_install();
+        assert(g_storage_failed && cubee_ota_busy() && commits == step);
+        assert(!activate_count && !restart_count && !boot_slot);
+        if (step == 1) assert(!write_count && !strstr(messages[0], "ACCEPTED"));
+        unsigned writes = write_count;
+        reboot_ram();
+        run_worker();
+        assert(strstr(stored_record.terminal_event, "INTERRUPTED") && writes == write_count);
+    }
+    // 新镜像已通过自检，提交终态或提交其确认时断电。模拟新值已写入的情况，
+    // 下一次启动必须沿用原终态，不能改写事件身份或再次选择槽位。
+    for (unsigned step = 9; step <= 10; ++step) {
+        reset_case();
+        receive_command(command, strlen(command));
+        execute_install();
+        assert(activate_count == 1 && commits == 8);
+        active_slot = 1;
+        image_states[1] = ESP_OTA_IMG_PENDING_VERIFY;
+        reboot_ram();
+        fail_commit_at = step;
+        bool saved = complete_recovery(g_recovery_status, g_recovery_error, g_recovery_message);
+        if (saved) service_reports();
+        assert(g_storage_failed && commits == step && !snapshot_count);
+        assert(stored_record.phase == OTA_TERMINAL && strstr(stored_record.terminal_event, "SUCCESS"));
+        char terminal[OTA_EVENT_BYTES];
+        strcpy(terminal, stored_record.terminal_event);
+        reboot_ram();
+        run_worker();
+        assert(!strcmp(messages[publish_count - 2], terminal));
+        assert(strstr(messages[publish_count - 1], "versionInfo"));
+        assert(!g_ota && activate_count == 1 && valid_count == 1 && stored_record.event_seq == 7);
+    }
+    puts("PASS: power cut after progress PUBACK and failures at all ten commits");
+}
+
+// 首次启动和终态结算后都不保留大块记录。重连直接使用已冻结的终态，只有新命令需要读盘。
+static void test_idle_record(const char *command)
+{
+    reset_case();
+    assert(!g_ota && !record_reads);
+    fail_allocation = sizeof(stored_record);
+    receive_command(command, strlen(command));
+    assert(!g_reserved && !cubee_ota_busy() && !record_exists && strstr(messages[0], "SAFETY_LIMIT"));
+    fail_allocation = 0;
+    receive_command(command, strlen(command));
+    assert(g_ota && g_reserved);
+    http_status = 403;
+    execute_install();
+    assert(g_ota && g_ota->event_count);
+    run_worker();
+    assert(!g_ota && !record_reads && !strcmp(g_last_terminal, stored_record.terminal_event));
+    const unsigned settled = commits;
+    reboot_ram();
+    assert(!g_ota && record_reads == 1);
+    run_worker();
+    assert(!strcmp(messages[publish_count - 2], stored_record.terminal_event));
+    // 模拟另一次建立会话，终态不能因已释放原合同而消失。
+    g_report_session = 0;
+    run_worker();
+    assert(!g_ota && record_reads == 1 && commits == settled);
+    assert(!strcmp(messages[publish_count - 2], stored_record.terminal_event));
+    assert(strstr(messages[publish_count - 1], "versionInfo"));
+    // 完全相同的重投无需新计划，给计划分配注入失败仍能重放原接单结果。
+    fail_allocation = sizeof(cubee_ota_plan_t);
+    assert(cubee_ota_submit(command, strlen(command)));
+    run_worker();
+    fail_allocation = 0;
+    assert(!g_ota && record_reads == 2 && commits == settled && !write_count);
+    assert(!strcmp(messages[publish_count - 3], stored_record.accepted_ack));
+    assert(!strcmp(messages[publish_count - 2], stored_record.terminal_event));
+    // 空闲期间旧记录不可读时，严禁当作首次接单或自动重置分区。
+    record_exists = false;
+    receive_command(command, strlen(command));
+    assert(!g_ota && g_storage_failed && commits == settled && !record_exists);
+    puts("PASS: idle RAM release, duplicate admission and reconnect replay without extra reads");
+}
+
+// 格式未知、长度异常、错误字段和缺少字符串终止符均应保留现场，不允许擦写镜像。
+static void test_bad_record(const char *command)
+{
+    for (int fault = 0; fault < 6; ++fault) {
+        reset_case();
+        receive_command(command, strlen(command));
+        assert(record_exists && commits == 1);
+        switch (fault) {
+        case 0: stored_bytes--; break;
+        case 1: stored_record.format++; break;
+        case 2: stored_record.used = 2; break;
+        case 3: stored_record.event_count = OTA_OUTBOX_SIZE + 1; break;
+        case 4: memset(stored_record.command, 'X', sizeof(stored_record.command)); break;
+        case 5:
+            stored_record.event_count = 1;
+            memset(stored_record.events[0], 'X', OTA_EVENT_BYTES);
+            break;
+        }
+        assert(!try_reboot() && g_storage_failed && !g_ota && !g_ota_ready);
+        assert(commits == 1 && !write_count && !activate_count);
+    }
+    reset_case();
+    receive_command(command, strlen(command));
+    fail_allocation = sizeof(stored_record);
+    assert(!try_reboot() && !g_ota && !g_storage_failed && commits == 1);
+    fail_allocation = 0;
+    reboot_ram();
+    run_worker();
+    assert(strstr(stored_record.terminal_event, "INTERRUPTED") && !write_count);
+    puts("PASS: corrupt legacy record preserved and low memory does not overwrite recovery");
+}
+
 /** @brief 运行实际 OTA、验签与摘要代码的集成回归，替身仅覆盖 SDK 和网络。 */
 int main(int argc, char **argv)
 {
     assert(argc == 2); char *command = load_command(argv[1], "valid.json");
+    test_storage_budget(command);
+    test_checkpoint_power_cut(command);
+    test_idle_record(command);
+    test_bad_record(command);
     test_offline_boot(command);
     test_worker_requests(command);
     test_version_does_not_block(command);
@@ -608,5 +805,5 @@ int main(int argc, char **argv)
     test_downgrade_and_recovery(downgrade); test_downgrade_failures(downgrade);
     command = load_command(argv[1], "downgrade-license.json"); test_downgrade_rejection(command); free(command);
     command = load_command(argv[1], "upgrade-both-operations.json"); test_ab_cycles(command, downgrade);
-    free(command); free(downgrade); puts("15 OTA runtime integration groups passed"); return 0;
+    free(command); free(downgrade); puts("19 OTA runtime integration groups passed"); return 0;
 }

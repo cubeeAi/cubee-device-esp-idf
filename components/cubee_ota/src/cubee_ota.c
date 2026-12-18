@@ -39,7 +39,7 @@ typedef enum { OTA_QUEUED, OTA_DOWNLOADING, OTA_VERIFYING, OTA_INSTALLING, OTA_R
 /** @brief 单次任务的持久化记录；操作方向保存在原始命令中，事件发送前原子提交。 */
 typedef struct {
     uint32_t format;
-    bool used;
+    uint8_t used;  // 格式 1 原 bool 占一字节，按整数读取以便拒绝损坏的标志。
     ota_phase_t phase;
     int64_t task_id;
     int64_t device_task_id;
@@ -64,7 +64,11 @@ typedef struct {
 } ota_record_t;
 
 static const char *TAG = "cubee_ota";
-static ota_record_t g_ota;
+// 格式 1 与在役固件双向兼容，两侧共用 execution。只有初始化和工作任务接触记录。
+// 空闲只保留重连补报所需的终态，下一次接单再从 NVS 取回原合同核对。
+_Static_assert(sizeof(ota_record_t) == 20032, "OTA format 1 layout changed");
+static ota_record_t *g_ota;
+static char g_last_terminal[OTA_EVENT_BYTES];
 static nvs_handle_t g_ota_nvs;
 // 持久化记录由 OTA 任务独占。收包任务只传递拷贝，发布回调只投递票据。
 static QueueHandle_t g_requests;
@@ -123,7 +127,9 @@ static receipt_t publish_version(void)
 /** @brief 保存整个上下文；失败后禁止继续激活，保留旧镜像和诊断现场。只在 OTA 任务执行。 */
 static bool save_record(void)
 {
-    if (nvs_set_blob(g_ota_nvs, "execution", &g_ota, sizeof(g_ota)) != ESP_OK || nvs_commit(g_ota_nvs) != ESP_OK) {
+    // 同一次启动的写入故障不可通过后续失败上报覆盖，留待重启按最后的快照恢复。
+    if (g_storage_failed) return false;
+    if (nvs_set_blob(g_ota_nvs, "execution", g_ota, sizeof(*g_ota)) != ESP_OK || nvs_commit(g_ota_nvs) != ESP_OK) {
         g_storage_failed = true;
         ESP_LOGE(TAG, "OTA context commit failed; activation disabled"); return false;
     }
@@ -150,14 +156,14 @@ static bool report_time(char output[21])
 /** @brief 将任务身份、阶段和错误生成稳定信封；原始 64 位整数不经浮点序列化。只在 OTA 任务执行。 */
 static bool queue_report(const char *status, uint32_t progress, const char *error, const char *message)
 {
-    if (g_ota.event_count == OTA_OUTBOX_SIZE || g_ota.event_seq == UINT32_MAX || progress < g_ota.progress) return false;
+    if (g_ota->event_count == OTA_OUTBOX_SIZE || g_ota->event_seq == UINT32_MAX || progress < g_ota->progress) return false;
     char reported_at[21]; if (!report_time(reported_at)) return false;
     unsigned char device_digest[32];
     const char *device_id = g_config.device_id;
     if (mbedtls_sha256((const unsigned char *)device_id, strlen(device_id), device_digest, 0) != 0) return false;
     char report_id[100];
     snprintf(report_id, sizeof(report_id), "ota-%02x%02x%02x%02x-%" PRId64 "-%u-%u", device_digest[0], device_digest[1], device_digest[2], device_digest[3],
-             g_ota.device_task_id, (unsigned)g_ota.attempt, (unsigned)(g_ota.event_seq + 1));
+             g_ota->device_task_id, (unsigned)g_ota->attempt, (unsigned)(g_ota->event_seq + 1));
     cJSON *root = cJSON_CreateObject();
     cJSON *params = cJSON_AddObjectToObject(root, "params");
     cJSON *modules = cJSON_AddArrayToObject(params, "modules");
@@ -169,22 +175,22 @@ static bool queue_report(const char *status, uint32_t progress, const char *erro
         cJSON_AddStringToObject(root, "eventType", error ? "error" : "info") &&
         cJSON_AddNumberToObject(root, "timestamp", (double)utc_ms()) &&
         cJSON_AddNumberToObject(params, "schemaVersion", 1) && cJSON_AddStringToObject(params, "reportId", report_id) &&
-        cJSON_AddNumberToObject(params, "eventSeq", g_ota.event_seq + 1) && cJSON_AddStringToObject(params, "reqId", g_ota.req_id) &&
+        cJSON_AddNumberToObject(params, "eventSeq", g_ota->event_seq + 1) && cJSON_AddStringToObject(params, "reqId", g_ota->req_id) &&
         cJSON_AddStringToObject(params, "productKey", g_config.product_key) && cJSON_AddStringToObject(params, "deviceId", device_id) &&
-        cubee_ota_json_add_integer(params, "taskId", g_ota.task_id) && cubee_ota_json_add_integer(params, "deviceTaskId", g_ota.device_task_id) &&
-        cJSON_AddNumberToObject(params, "attempt", g_ota.attempt) && cJSON_AddStringToObject(params, "reportedAt", reported_at) &&
+        cubee_ota_json_add_integer(params, "taskId", g_ota->task_id) && cubee_ota_json_add_integer(params, "deviceTaskId", g_ota->device_task_id) &&
+        cJSON_AddNumberToObject(params, "attempt", g_ota->attempt) && cJSON_AddStringToObject(params, "reportedAt", reported_at) &&
         cJSON_AddStringToObject(module, "moduleCode", "MAIN") && cJSON_AddStringToObject(module, "artifactType", "FIRMWARE") &&
-        cubee_ota_json_add_integer(module, "packageId", g_ota.package_id) && cJSON_AddStringToObject(module, "status", status) &&
+        cubee_ota_json_add_integer(module, "packageId", g_ota->package_id) && cJSON_AddStringToObject(module, "status", status) &&
         cJSON_AddNumberToObject(module, "progress", progress) && cJSON_AddStringToObject(module, "installedVersion", g_version.version) &&
         (error ? cJSON_AddStringToObject(module, "errorCode", error) : cJSON_AddNullToObject(module, "errorCode")) &&
         (message ? cJSON_AddStringToObject(module, "errorMessage", message) : cJSON_AddNullToObject(module, "errorMessage"));
     char *serialized = valid ? cJSON_PrintUnformatted(root) : NULL;
     valid = serialized && strlen(serialized) < OTA_EVENT_BYTES;
     if (valid) {
-        memcpy(g_ota.events[g_ota.event_count], serialized, strlen(serialized) + 1);
-        ++g_ota.event_count; ++g_ota.event_seq; g_ota.progress = progress;
+        memcpy(g_ota->events[g_ota->event_count], serialized, strlen(serialized) + 1);
+        ++g_ota->event_count; ++g_ota->event_seq; g_ota->progress = progress;
         if (strcmp(status, "SUCCESS") == 0 || strcmp(status, "FAILED") == 0 || strcmp(status, "ROLLED_BACK") == 0 || strcmp(status, "ROLLBACK_FAILED") == 0)
-            memcpy(g_ota.terminal_event, serialized, strlen(serialized) + 1);
+            memcpy(g_ota->terminal_event, serialized, strlen(serialized) + 1);
         valid = save_record();
     }
     if (module && !modules) cJSON_Delete(module);
@@ -203,7 +209,7 @@ static bool wait_published(receipt_t expected, int64_t until_ms)
         } else if (g_reserved && !g_storage_failed && !g_final_ack_until) {
             // 网络慢时也要答复并发投递。新 reqId 的接单必须等待自己的确认。
             process_waiting_requests();
-            if (g_storage_failed || (g_ota.phase == OTA_QUEUED && g_acceptance.ticket != expected.ticket))
+            if (g_storage_failed || (g_ota->phase == OTA_QUEUED && g_acceptance.ticket != expected.ticket))
                 return false;
         }
     }
@@ -214,12 +220,17 @@ static bool wait_published(receipt_t expected, int64_t until_ms)
 static bool drain_reports(int64_t until_ms)
 {
     // 单写者可以直接借用队首，publish 返回前已复制。确认后才移动后续事件。
-    while (g_ota.event_count) {
+    while (g_ota && g_ota->event_count) {
         if (g_storage_failed || now_ms() >= until_ms ||
-            !wait_published(publish(g_ota.events[0], CUBEE_OTA_EVENT, true), until_ms)) return false;
-        --g_ota.event_count;
-        memmove(g_ota.events[0], g_ota.events[1], g_ota.event_count * OTA_EVENT_BYTES);
-        if (!save_record()) return false;
+            !wait_published(publish(g_ota->events[0], CUBEE_OTA_EVENT, true), until_ms)) return false;
+        --g_ota->event_count;
+        memmove(g_ota->events[0], g_ota->events[1], g_ota->event_count * OTA_EVENT_BYTES);
+        // 本次安装的中间进度只在 RAM 出队。下一阶段会先持久化再发布，
+        // 期间掉电最多重放刚确认的同一信封，原 reportId、序号与内容不变。
+        // 切换启动槽、恢复补报或终态必须独立确认落盘，旧版启动时也能直接读取。
+        bool intermediate = g_reserved && !g_ota->event_count &&
+            (g_ota->phase == OTA_DOWNLOADING || g_ota->phase == OTA_VERIFYING || g_ota->phase == OTA_INSTALLING);
+        if (!intermediate && !save_record()) return false;
     }
     return !g_storage_failed;
 }
@@ -227,7 +238,7 @@ static bool drain_reports(int64_t until_ms)
 /** @brief 保存阶段后按预算发送，进度只能递增；发送失败由任务错误路径保留并补报。 */
 static bool enter_phase(ota_phase_t phase, const char *status, uint32_t progress, int64_t until_ms)
 {
-    g_ota.phase = phase;
+    g_ota->phase = phase;
     bool saved = queue_report(status, progress, NULL, NULL);
     return saved && drain_reports(until_ms);
 }
@@ -235,8 +246,8 @@ static bool enter_phase(ota_phase_t phase, const char *status, uint32_t progress
 /** @brief 标记失败并持久化报告；不发送失败 ACK，避免提前结束平台的回滚状态。 */
 static void fail_execution(const char *code, const char *message)
 {
-    g_ota.phase = OTA_TERMINAL;
-    bool saved = queue_report("FAILED", g_ota.progress, code, message);
+    g_ota->phase = OTA_TERMINAL;
+    bool saved = queue_report("FAILED", g_ota->progress, code, message);
     if (!saved) g_storage_failed = true;
     g_version_pending = true; g_ota_busy = !saved;
     if (saved && g_reserved) {
@@ -327,14 +338,14 @@ static void execute_install(void)
     cubee_ota_plan_t *plan = calloc(1, sizeof(*plan));
     if (!plan) { fail_execution("OUT_OF_MEMORY", "OTA worker 内存不足"); return; }
     // 任务记录只有这个工作任务能修改，下载期间不额外复制 8 KiB 的报文。
-    const char *command = g_ota.command;
-    const char *ack = g_ota.accepted_ack;
+    const char *command = g_ota->command;
+    const char *ack = g_ota->accepted_ack;
     const char *error, *message;
     if (!cubee_ota_verify_command(command, strlen(command), &g_config,
                                        g_version.version, g_version.sha256, utc_seconds(), plan, &error, &message)) {
         fail_execution(error, message); goto cleanup;
     }
-    int64_t remaining_seconds = g_ota.expires_at - utc_seconds();
+    int64_t remaining_seconds = g_ota->expires_at - utc_seconds();
     if (remaining_seconds <= 0) { fail_execution("EXECUTION_TIMEOUT", "任务接受后的执行预算已耗尽"); goto cleanup; }
     if (remaining_seconds > plan->timeout_seconds) remaining_seconds = plan->timeout_seconds;
     int64_t until_ms = now_ms() + remaining_seconds * 1000;
@@ -356,13 +367,13 @@ static void execute_install(void)
         fail_execution("ACK_DELIVERY_FAILED", "接单尚未确认，禁止安装"); goto cleanup;
     }
     // 等待确认期间可能换绑请求并刷新 URL，仍须重新验证完整合同。
-    if (strcmp(plan->req_id, g_ota.req_id) &&
+    if (strcmp(plan->req_id, g_ota->req_id) &&
         !cubee_ota_verify_command(command, strlen(command), &g_config, g_version.version, g_version.sha256,
                                   utc_seconds(), plan, &error, &message)) {
         fail_execution(error, message); goto cleanup;
     }
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
-    if (target == NULL || target == esp_ota_get_running_partition() || strcmp(g_ota.target_slot, target->label) || plan->file_size > target->size) { fail_execution("INSUFFICIENT_SPACE", "没有足够的非活动升级槽位"); goto cleanup; }
+    if (target == NULL || target == esp_ota_get_running_partition() || strcmp(g_ota->target_slot, target->label) || plan->file_size > target->size) { fail_execution("INSUFFICIENT_SPACE", "没有足够的非活动升级槽位"); goto cleanup; }
     error = "PROGRESS_DELIVERY_FAILED"; message = "下载阶段未能持久化或送达 Broker";
     if (!enter_phase(OTA_DOWNLOADING, "DOWNLOADING", 0, until_ms) || !download_image(plan, target, until_ms, &error, &message)) {
         if (!g_storage_failed) fail_execution(error, message);
@@ -436,12 +447,23 @@ static void service_version(void)
     }
 }
 
+// 仅在没有调用者借用记录字段时释放。未结算任务或尚有进度待发必须保留完整记录，
+// 避免断线重试重复分配。已完成任务的命令和下载链接不随重连常驻。
+static void release_settled_record(void)
+{
+    if (!g_ota || g_storage_failed || g_ota->phase != OTA_TERMINAL || g_ota->event_count) return;
+    memcpy(g_last_terminal, g_ota->terminal_event, strlen(g_ota->terminal_event) + 1);
+    free(g_ota);
+    g_ota = NULL;
+}
+
 // 仅从工作任务调用。首次同步、重连、终态重投均先清空持久化进度再报告版本。
 static void service_reports(void)
 {
     if (!drain_reports(now_ms() + 5000)) return;
+    release_settled_record();
     if (g_replay_terminal) {
-        if (!wait_published(publish(g_ota.terminal_event, CUBEE_OTA_EVENT, true), now_ms() + 5000)) return;
+        if (!wait_published(publish(g_last_terminal, CUBEE_OTA_EVENT, true), now_ms() + 5000)) return;
         g_replay_terminal = false;
         g_snapshot = (receipt_t){0};
     }
@@ -460,18 +482,17 @@ static void ota_worker(void *arg)
         }
         if (session != g_report_session) {
             g_report_session = session;
-            g_replay_terminal = g_ota.used && g_ota.phase == OTA_TERMINAL &&
-                                !g_ota.event_count && g_ota.terminal_event[0];
+            g_replay_terminal = g_last_terminal[0] != 0;
             g_version_pending = true;
         }
-        if (g_ota.event_count || g_replay_terminal || g_version_pending) service_reports();
+        if ((g_ota && g_ota->event_count) || g_replay_terminal || g_version_pending) service_reports();
         if (g_storage_failed || session != session_id()) continue;
         request_t *r;
         if (xQueueReceive(g_requests, &r, pdMS_TO_TICKS(200)) == pdTRUE) {
             receive_command(r->data, r->length);
             free(r);
         }
-        if (!g_storage_failed && g_ota.used && g_ota.phase == OTA_QUEUED) {
+        if (!g_storage_failed && g_ota && g_ota->phase == OTA_QUEUED) {
             process_waiting_requests();
             if (!g_storage_failed) execute_install();
         }
@@ -481,13 +502,13 @@ static void ota_worker(void *arg)
 /** @brief 在同步 UTC 后生成恢复终态；恢复判断已在本地自检完成，报告序号继续旧任务。 */
 static bool complete_recovery(const char *status, const char *error, const char *message)
 {
-    ota_phase_t previous_phase = g_ota.phase;
-    bool saved = strcmp(status, "ROLLED_BACK") != 0 || queue_report("ROLLBACKING", g_ota.progress, error, message);
+    ota_phase_t previous_phase = g_ota->phase;
+    bool saved = strcmp(status, "ROLLED_BACK") != 0 || queue_report("ROLLBACKING", g_ota->progress, error, message);
     if (saved) {
-        g_ota.phase = OTA_TERMINAL;
-        saved = queue_report(status, strcmp(status, "SUCCESS") == 0 ? 100 : g_ota.progress, error, message);
+        g_ota->phase = OTA_TERMINAL;
+        saved = queue_report(status, strcmp(status, "SUCCESS") == 0 ? 100 : g_ota->progress, error, message);
     }
-    if (!saved) g_ota.phase = previous_phase;
+    if (!saved) g_ota->phase = previous_phase;
     g_version_pending = true; g_ota_busy = !saved; return saved;
 }
 
@@ -511,34 +532,60 @@ static void recovery_worker(void *arg)
 /** @brief 验证持久化记录的边界与 NUL 终止，格式未知或损坏时禁止升级而不擦除恢复现场。 */
 static bool valid_record(void)
 {
-    return g_ota.format == OTA_RECORD_FORMAT && g_ota.event_count <= OTA_OUTBOX_SIZE && (uint32_t)g_ota.phase <= OTA_TERMINAL &&
-        memchr(g_ota.command, '\0', sizeof(g_ota.command)) && memchr(g_ota.req_id, '\0', sizeof(g_ota.req_id)) &&
-        memchr(g_ota.source_version, '\0', sizeof(g_ota.source_version)) && memchr(g_ota.target_version, '\0', sizeof(g_ota.target_version)) &&
-        memchr(g_ota.source_sha, '\0', sizeof(g_ota.source_sha)) && memchr(g_ota.target_sha, '\0', sizeof(g_ota.target_sha)) &&
-        memchr(g_ota.source_slot, '\0', sizeof(g_ota.source_slot)) && memchr(g_ota.target_slot, '\0', sizeof(g_ota.target_slot)) &&
-        memchr(g_ota.accepted_ack, '\0', sizeof(g_ota.accepted_ack)) && memchr(g_ota.terminal_event, '\0', sizeof(g_ota.terminal_event));
+    if (g_ota->used != 1 || g_ota->event_count > OTA_OUTBOX_SIZE ||
+        (g_ota->phase == OTA_TERMINAL && !g_ota->terminal_event[0])) return false;
+    for (uint32_t i = 0; i < g_ota->event_count; ++i)
+        if (!memchr(g_ota->events[i], '\0', OTA_EVENT_BYTES)) return false;
+    return g_ota->format == OTA_RECORD_FORMAT && (uint32_t)g_ota->phase <= OTA_TERMINAL &&
+        memchr(g_ota->command, '\0', sizeof(g_ota->command)) && memchr(g_ota->req_id, '\0', sizeof(g_ota->req_id)) &&
+        memchr(g_ota->source_version, '\0', sizeof(g_ota->source_version)) && memchr(g_ota->target_version, '\0', sizeof(g_ota->target_version)) &&
+        memchr(g_ota->source_sha, '\0', sizeof(g_ota->source_sha)) && memchr(g_ota->target_sha, '\0', sizeof(g_ota->target_sha)) &&
+        memchr(g_ota->source_slot, '\0', sizeof(g_ota->source_slot)) && memchr(g_ota->target_slot, '\0', sizeof(g_ota->target_slot)) &&
+        memchr(g_ota->accepted_ack, '\0', sizeof(g_ota->accepted_ack)) && memchr(g_ota->terminal_event, '\0', sizeof(g_ota->terminal_event));
+}
+
+// 只在首次启动允许缺少记录。已缓存的任务在运行中丢失或损坏时，不能当作首次接单。
+// 内存不足不覆盖旧记录，调用方可以在资源恢复后重试。
+static bool load_record(bool boot)
+{
+    size_t bytes = 0;
+    if (boot) {
+        esp_err_t result = nvs_get_blob(g_ota_nvs, "execution", NULL, &bytes);
+        if (result == ESP_ERR_NVS_NOT_FOUND) return true;
+        if (result != ESP_OK || bytes != sizeof(*g_ota)) goto corrupt;
+    }
+    g_ota = malloc(sizeof(*g_ota));
+    if (!g_ota) return false;
+    bytes = sizeof(*g_ota);
+    if (nvs_get_blob(g_ota_nvs, "execution", g_ota, &bytes) != ESP_OK ||
+        bytes != sizeof(*g_ota) || !valid_record()) goto corrupt;
+    if (!boot && (g_ota->phase != OTA_TERMINAL || g_ota->event_count ||
+                  strcmp(g_ota->terminal_event, g_last_terminal))) goto corrupt;
+    return true;
+corrupt:
+    free(g_ota);
+    g_ota = NULL;
+    g_storage_failed = true;
+    ESP_LOGE(TAG, "OTA context invalid; preserve storage for maintenance");
+    return false;
 }
 
 /** @brief 初始化实际镜像信息并恢复跨重启任务，健康检查失败时由 ESP-IDF 回退旧槽位。 */
 static bool restore(void)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
-    if (!running) return false;
-    size_t bytes = sizeof(g_ota); esp_err_t read = nvs_get_blob(g_ota_nvs, "execution", &g_ota, &bytes);
-    if (read == ESP_ERR_NVS_NOT_FOUND) { memset(&g_ota, 0, sizeof(g_ota)); g_ota.format = OTA_RECORD_FORMAT; }
-    else if (read != ESP_OK || bytes != sizeof(g_ota) || !valid_record()) { g_storage_failed = true; ESP_LOGE(TAG, "OTA context invalid; preserve storage for maintenance"); return false; }
-    for (uint32_t i = 0; i < g_ota.event_count; ++i)
-        if (memchr(g_ota.events[i], '\0', OTA_EVENT_BYTES) == NULL) return false;
+    g_last_terminal[0] = 0;
+    if (!running || !load_record(true)) return false;
     void (*worker)(void *) = ota_worker;
-    if (g_ota.used && g_ota.phase != OTA_TERMINAL) {
+    if (g_ota && g_ota->phase != OTA_TERMINAL) {
         g_ota_busy = true; g_version_pending = true;
         // 本地镜像安全与平台补报分开处理。未校时、掉线时原记录保持不变，
         // 但确认可用的镜像允许恢复配网，不能要求用户先联网才能修复联网。
-        bool source_running = strcmp(g_version.slot, g_ota.source_slot) == 0 &&
-            strcmp(g_version.version, g_ota.source_version) == 0 &&
-            strcmp(g_version.sha256, g_ota.source_sha) == 0;
-        bool target_running = strcmp(g_version.slot, g_ota.target_slot) == 0;
-        bool target_healthy = target_running && strcmp(g_version.version, g_ota.target_version) == 0 && strcmp(g_version.sha256, g_ota.target_sha) == 0 && g_config.self_test(g_config.ctx);
+        bool source_running = strcmp(g_version.slot, g_ota->source_slot) == 0 &&
+            strcmp(g_version.version, g_ota->source_version) == 0 &&
+            strcmp(g_version.sha256, g_ota->source_sha) == 0;
+        bool target_running = strcmp(g_version.slot, g_ota->target_slot) == 0;
+        bool target_healthy = target_running && strcmp(g_version.version, g_ota->target_version) == 0 && strcmp(g_version.sha256, g_ota->target_sha) == 0 && g_config.self_test(g_config.ctx);
         esp_ota_img_states_t image_state;
         if (target_running && !target_healthy) {
             ESP_LOGE(TAG, "target boot self-check failed; requesting rollback");
@@ -551,8 +598,8 @@ static bool restore(void)
             g_ota_busy = false;
             snprintf(g_recovery_status, sizeof(g_recovery_status), "SUCCESS"); snprintf(g_version.boot_reason, sizeof(g_version.boot_reason), "OTA_REBOOT");
         } else {
-            const esp_partition_t *target = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, g_ota.target_slot);
-            bool rolled_back = g_ota.phase == OTA_REBOOTING && target && esp_ota_get_state_partition(target, &image_state) == ESP_OK &&
+            const esp_partition_t *target = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, g_ota->target_slot);
+            bool rolled_back = g_ota->phase == OTA_REBOOTING && target && esp_ota_get_state_partition(target, &image_state) == ESP_OK &&
                 (image_state == ESP_OTA_IMG_ABORTED || image_state == ESP_OTA_IMG_INVALID) &&
                 source_running;
             if (source_running) g_ota_busy = false;
@@ -571,7 +618,8 @@ static bool restore(void)
             }
             if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return false;
         }
-        g_version_pending = g_ota.used;
+        g_version_pending = g_ota != NULL;
+        release_settled_record();
     }
     if (xTaskCreate(worker, "cubee_ota", 12288, NULL, 4, NULL) != pdPASS) return false;
     return true;
@@ -596,6 +644,8 @@ bool cubee_ota_init(const cubee_ota_config_t *cfg)
     g_snapshot_retry = 0;
     g_report_session = 0;
     if (!g_publish_acks || !g_requests || !g_submit_gate || !restore()) {
+        free(g_ota);
+        g_ota = NULL;
         if (g_submit_gate) vSemaphoreDelete(g_submit_gate);
         if (g_publish_acks) vQueueDelete(g_publish_acks);
         if (g_requests) vQueueDelete(g_requests);
@@ -654,8 +704,8 @@ static bool save_accepted_ack(const char *req_id)
         cJSON_AddNumberToObject(ack, "timestamp", (double)utc_ms()) &&
         cJSON_AddNumberToObject(ack, "seq", (double)now_ms());
     char *text = valid ? cJSON_PrintUnformatted(ack) : NULL;
-    valid = text && strlen(text) < sizeof(g_ota.accepted_ack);
-    if (valid) memcpy(g_ota.accepted_ack, text, strlen(text) + 1);
+    valid = text && strlen(text) < sizeof(g_ota->accepted_ack);
+    if (valid) memcpy(g_ota->accepted_ack, text, strlen(text) + 1);
     cJSON_free(text); cJSON_Delete(ack); return valid;
 }
 
@@ -670,32 +720,38 @@ static void admit(const char *command, size_t length, cJSON *root)
     int64_t created_at;
     bool envelope_valid = req_id[0] && cJSON_IsString(inner_req) && strcmp(req_id, inner_req->valuestring) == 0 &&
         cubee_ota_json_integer(root, "ts", 1, INT64_MAX, &created_at);
-    if (strlen(req_id) >= sizeof(g_ota.req_id)) { send_ack(req_id, false, "BAD_PAYLOAD", "请求标识超过持久记录容量"); return; }
+    if (strlen(req_id) >= sizeof(g_ota->req_id)) { send_ack(req_id, false, "BAD_PAYLOAD", "请求标识超过持久记录容量"); return; }
     if (!envelope_valid) { send_ack(req_id, false, "BAD_PAYLOAD", "OTA 请求身份或创建时间非法"); return; }
     if (!g_ota_ready || g_storage_failed) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 存储或运行镜像尚未就绪"); return; }
-    bool identical = g_ota.used && same_execution(command, g_ota.command);
-    if (!identical && g_ota_busy) {
+    // 终态已补报才会释放原合同。出现故障时保留 NVS，不能将旧任务当作新任务。
+    if (!g_ota && g_last_terminal[0] && !load_record(false)) {
+        send_ack(req_id, false, "SAFETY_LIMIT", "无法读取上一升级记录");
+        return;
+    }
+    bool unchanged = g_ota && !strcmp(command, g_ota->command);
+    bool identical = unchanged || (g_ota && same_execution(command, g_ota->command));
+    if (!identical && g_ota && g_ota_busy) {
         int64_t task, attempt;
         bool conflict = cubee_ota_json_integer(payload, "deviceTaskId", 1, INT64_MAX, &task) &&
             cubee_ota_json_integer(payload, "attempt", 1, INT32_MAX, &attempt) &&
-            task == g_ota.device_task_id && attempt == g_ota.attempt;
+            task == g_ota->device_task_id && attempt == g_ota->attempt;
         send_ack(req_id, false, conflict ? "BAD_PAYLOAD" : "BUSY",
                  conflict ? "同执行身份的安装计划发生冲突" : "已有 OTA 任务正在执行");
         return;
     }
-    cubee_ota_plan_t *plan = calloc(1, sizeof(*plan));
-    if (!plan) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 预检内存不足"); return; }
+    // 相同合同只重放或更新投递身份，不再分配一份安装计划。
+    cubee_ota_plan_t *plan = identical ? NULL : malloc(sizeof(*plan));
+    if (!identical && !plan) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 预检内存不足"); return; }
     const char *code, *message;
     // 已持久化的相同执行合同直接重放接受结果；截止时间已过也不能用失败 ACK 终结原任务。
-    if (!identical && !cubee_ota_verify_command(command, length, &g_config, g_version.version, g_version.sha256,
+    if (!identical && !cubee_ota_verify_parsed(root, &g_config, g_version.version, g_version.sha256,
                                        utc_seconds(), plan, &code, &message)) {
         send_ack(req_id, false, code, message); goto cleanup;
     }
-    if (identical) memcpy(plan->req_id, req_id, strlen(req_id) + 1);
-    if (!identical && g_ota.used && (g_ota.event_count || g_version_pending)) {
+    if (!identical && g_ota && (g_ota->event_count || g_version_pending)) {
         send_ack(req_id, false, "BUSY", "已有 OTA 任务或终态报告尚未安全完成"); goto cleanup;
     }
-    if (!identical && g_ota.used && plan->device_task_id == g_ota.device_task_id && plan->attempt <= g_ota.attempt) {
+    if (!identical && g_ota && plan->device_task_id == g_ota->device_task_id && plan->attempt <= g_ota->attempt) {
         send_ack(req_id, false, "BAD_PAYLOAD", "旧尝试或同执行身份的安装计划发生冲突"); goto cleanup;
     }
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
@@ -703,36 +759,43 @@ static void admit(const char *command, size_t length, cJSON *root)
         send_ack(req_id, false, "SAFETY_LIMIT", "目标槽位空间不足或目标版本与实际版本相同"); goto cleanup;
     }
     if (!identical) {
+        // 首次升级在完成预检后才申请整条记录。不能占用产品窗口后再因分配失败泄漏互斥。
+        ota_record_t *record = g_ota ? g_ota : malloc(sizeof(*record));
+        if (!record) {
+            send_ack(req_id, false, "SAFETY_LIMIT", "OTA 记录内存不足"); goto cleanup;
+        }
         if (!g_config.acquire(g_config.ctx)) {
+            if (!g_ota) free(record);
             send_ack(req_id, false, "BUSY", "设备正在配网、重启或执行控制"); goto cleanup;
         }
+        g_ota = record;
+        g_last_terminal[0] = 0;
         g_reserved = true;
         g_ota_busy = true;
         g_version_pending = false;
         g_snapshot = (receipt_t){0};
-        memset(&g_ota, 0, sizeof(g_ota)); g_ota.format = OTA_RECORD_FORMAT; g_ota.used = true; g_ota.phase = OTA_QUEUED;
-        g_ota.task_id = plan->task_id; g_ota.device_task_id = plan->device_task_id; g_ota.package_id = plan->package_id;
-        g_ota.attempt = plan->attempt; g_ota.file_size = plan->file_size;
-        g_ota.expires_at = utc_seconds() + plan->timeout_seconds;
-        snprintf(g_ota.source_version, sizeof(g_ota.source_version), "%s", g_version.version); snprintf(g_ota.source_sha, sizeof(g_ota.source_sha), "%s", g_version.sha256);
-        snprintf(g_ota.source_slot, sizeof(g_ota.source_slot), "%s", g_version.slot); snprintf(g_ota.target_slot, sizeof(g_ota.target_slot), "%s", target->label);
-        snprintf(g_ota.target_version, sizeof(g_ota.target_version), "%s", plan->target_version); snprintf(g_ota.target_sha, sizeof(g_ota.target_sha), "%s", plan->sha256);
+        memset(g_ota, 0, sizeof(*g_ota)); g_ota->format = OTA_RECORD_FORMAT; g_ota->used = true; g_ota->phase = OTA_QUEUED;
+        g_ota->task_id = plan->task_id; g_ota->device_task_id = plan->device_task_id; g_ota->package_id = plan->package_id;
+        g_ota->attempt = plan->attempt; g_ota->file_size = plan->file_size;
+        g_ota->expires_at = utc_seconds() + plan->timeout_seconds;
+        snprintf(g_ota->source_version, sizeof(g_ota->source_version), "%s", g_version.version); snprintf(g_ota->source_sha, sizeof(g_ota->source_sha), "%s", g_version.sha256);
+        snprintf(g_ota->source_slot, sizeof(g_ota->source_slot), "%s", g_version.slot); snprintf(g_ota->target_slot, sizeof(g_ota->target_slot), "%s", target->label);
+        snprintf(g_ota->target_version, sizeof(g_ota->target_version), "%s", plan->target_version); snprintf(g_ota->target_sha, sizeof(g_ota->target_sha), "%s", plan->sha256);
     }
-    bool new_request = strcmp(g_ota.req_id, plan->req_id) != 0;
-    snprintf(g_ota.req_id, sizeof(g_ota.req_id), "%s", plan->req_id);
+    bool new_request = strcmp(g_ota->req_id, req_id) != 0;
+    memcpy(g_ota->req_id, req_id, strlen(req_id) + 1);
     // 完全相同的重投直接重发稳定回执，不重复改写整个状态分区。
-    bool changed = !identical || strcmp(g_ota.command, command);
-    if (changed) {
-        memset(g_ota.command, 0, sizeof(g_ota.command));
-        memcpy(g_ota.command, command, length);
+    if (!unchanged) {
+        memset(g_ota->command, 0, sizeof(g_ota->command));
+        memcpy(g_ota->command, command, length);
     }
-    bool saved = !changed || ((!new_request || save_accepted_ack(plan->req_id)) && save_record());
+    bool saved = unchanged || ((!new_request || save_accepted_ack(req_id)) && save_record());
     if (!saved) g_storage_failed = true;
-    bool replay_terminal = identical && g_ota.phase == OTA_TERMINAL;
-    const char *ack = g_ota.accepted_ack;
+    bool replay_terminal = identical && g_ota->phase == OTA_TERMINAL;
+    const char *ack = g_ota->accepted_ack;
     if (saved) {
         if (replay_terminal) { g_replay_terminal = true; g_version_pending = true; }
-        if (g_ota.phase == OTA_QUEUED && (new_request || !g_acceptance.ticket))
+        if (g_ota->phase == OTA_QUEUED && (new_request || !g_acceptance.ticket))
             g_acceptance = publish(ack, CUBEE_OTA_ACK, true);
         else publish_reply(ack);
     }
@@ -765,6 +828,7 @@ static void receive_command(const char *command, size_t length)
         length = strlen(clean);
     }
     admit(command, length, root);
+    release_settled_record();
     cJSON_free(clean);
     cJSON_Delete(root);
 }
