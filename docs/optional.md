@@ -17,11 +17,11 @@ dependencies:
   cubee_ota:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_ota
-    version: "v0.2.0"
+    version: "v0.2.1"
   cubee_provisioning:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_provisioning
-    version: "v0.2.0"
+    version: "v0.2.1"
 ```
 
 保留产品原来的分区、凭据与控制策略。固件接入和回退应一起变更 manifest、锁文件、构建配置与适配代码。避免把整个 SDK 的 `components` 加到自动发现路径，否则全量构建可能会触发未选功能的要求。
@@ -54,6 +54,12 @@ if (body) {
 
 桌宠继续使用[低延迟配置](../profiles/deskpet.defaults)。普通命令接单不等待 OTA 任务、UI 或 PUBACK。保留普通终态先于增量，发送方为回执留出容量。对比接入前后的首次控制、连续控制、刚发遥测、OTA 预检及重连后控制的分段 P50 / P95 与超时。50 ms 是读等待参数，不能用它代替端到端测量。
 
+### 并发与离线恢复
+
+- OTA 工作任务在开始安装前、下载中、等待确认以及切换启动槽前检查已交接的请求。已接单的相同计划重放接单回执，另一任务返回 `BUSY`，同一执行身份但计划冲突会拒绝。切换启动槽前停止接收入队并限时确认末批回执。设备离线或传输失败时无法保证平台已收到回执。
+- 启动后核实新镜像、通过本地自检并完成启动确认，或核实运行的确为上一任务的来源镜像后，允许恢复本地配网。此时 `cubee_ota_busy()` 可以为 false，而 `cubee_ota_version_report_ready()` 仍为 false。未恢复可信时间和会话时保留原记录。先补进度与终态，再发送真实版本。
+- 版本报告通过非阻塞票据检查等待 PUBACK，未确认按 5 秒间隔重试。普通启动报告不阻塞新任务。上一任务的关键报告尚未完成时不覆盖任务记录。OTA 接单和切换前的进度仍须得到对应的传输确认。
+
 ## 网络诊断
 
 将 `cubee_net_diag_t` 清零，在产品网络锁内更新。首次订阅全部就绪调用 `cubee_net_diag_ready`。错误线索传 `cubee_net_diag_error`，失联时调用 `cubee_net_diag_lost`，恢复订阅后再次调用 `ready`。使用单调毫秒计算离线时长。最早的失效信号决定原因，最多保留两条，满时 `ready` 返回 false，已有记录继续保留。
@@ -68,3 +74,11 @@ if (body) {
 2. 调用 `cubee_provisioning_start`，传入原子保存回调 `save`。服务独占 80 端口，仅允许访问热点本机地址。手机连接设备热点后在浏览器打开热点的 IPv4 地址，页面通过 `GET /scan`、`POST /save` 和 `GET /wifi/status` 交互。扫描与保存需同源意图头，凭据只放 POST 正文。本地服务使用 HTTP，安全依赖受保护的热点与有限开放窗口。
 3. 默认在独立任务中限时试连，切换 STA 前后保留热点。必须得到本轮 IP 并核对关联结果，才调用 `save`。该回调只持久化产品自己的凭据格式，失败要保留旧值。若产品已有网络状态机，传入限时 `trial` 回调替代内置试连，确保返回前清理旧事件。回调不能保留密码指针、直接停服或重启。
 4. 产品任务读取 `cubee_provisioning_state`，保存成功后给页面留出查询时间，再调用 `cubee_provisioning_stop`。试连工作未结束时稍后重试。服务停止后产品关闭热点、重建连接或安排重启。桌宠重建 Wi-Fi 后重新应用低延迟 STA 策略。
+
+### 自定义配网页面的试连编号
+
+内置页面已处理以下规则。自定义 HTTP 客户端升级到 v0.2.1 时也要同步调整。
+
+- 保留 `X-Cubee-Provision: 1`。每次明确提交时生成 16 个随机字节，以 32 个小写十六进制字符作为 `X-Cubee-Trial` 发给 `POST /save`。缺失或非法编号返回 HTTP 400。编号只用于识别结果，不替代受保护的热点或鉴权。
+- 本次 `GET /wifi/status` 查询应使用相同的 `X-Cubee-Trial`。页面只将编号放入 `sessionStorage` 以支持刷新，不保存密码。POST 响应丢失时查询原编号，不自动重发凭据。用户主动重试时换新编号。
+- 只有本次对应的 `saved` 表示保存成功。设备正在处理其他页面或已经由其他页面完成时，查询分别返回 `other_busy` 或 `other_saved`。收到 HTTP 409 表示本次未受理，不能把其他手机的结果显示为本次成功。

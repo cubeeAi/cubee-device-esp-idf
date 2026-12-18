@@ -31,11 +31,13 @@ typedef struct {
 // OTA 持有本次启动的版本快照，使用专用 ota_state 分区和一个常驻工作任务。
 bool cubee_ota_init(const cubee_ota_config_t *config);
 const cubee_version_t *cubee_ota_version(void);
+// 仅表示本地操作互斥。已确认安全的镜像可以离线配网，补报仍在后台等待。
 bool cubee_ota_busy(void);
+// 普通遥测附带版本前检查此项。上一任务的终态和关键版本报告保持先后顺序。
 bool cubee_ota_version_report_ready(void);
 
 // 专项 handoff 仅复制原文并零等待入队，true 不表示已接单。
-// false 由调用方用收到的 reqId 快速回复 BUSY 或拒绝，不能转入普通执行队列。
+// 队满、即将重启或不可用时返回 false，由调用方按原 reqId 快速拒绝，不能转入普通队列。
 bool cubee_ota_submit(const char *wire, size_t length);
 
 // 仅投递当前客户端对应的非零票据。确认是传输层信号，不能代替安装结果。

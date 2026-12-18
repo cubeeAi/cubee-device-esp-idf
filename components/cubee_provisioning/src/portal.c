@@ -18,6 +18,8 @@
 
 extern const char page[] asm("_binary_cubee_setup_html_start");
 static httpd_handle_t server;
+// 由串行 HTTP 任务独占，工作任务只通过原子 state 返回结果。
+static char owner[CUBEE_TRIAL_ID_SIZE];
 static cubee_provisioning_config_t cfg;
 static atomic_int state = CUBEE_WIFI_CLOSING;
 static esp_netif_t *ap, *sta;
@@ -121,13 +123,22 @@ static esp_err_t root(httpd_req_t *r)
     return httpd_resp_sendstr(r, page);
 }
 
-// 只有固件实际保存后才返回 saved，轮询接口不返回 SSID、密码或设备身份。
+// 查询只使用请求方持有的编号，禁止从响应得知其他手机的编号和凭据。
+static bool read_trial(httpd_req_t *r, char id[CUBEE_TRIAL_ID_SIZE])
+{
+    return httpd_req_get_hdr_value_str(r, "X-Cubee-Trial", id, CUBEE_TRIAL_ID_SIZE) == ESP_OK &&
+           cubee_trial_id_valid(id);
+}
+
 static esp_err_t status(httpd_req_t *r)
 {
     static const char *const names[] = {"idle", "connecting", "failed", "save_failed", "saved", "closed"};
+    char id[CUBEE_TRIAL_ID_SIZE];
+    const char *viewer = read_trial(r, id) ? id : NULL;
+    const char *result = cubee_trial_status(names[atomic_load(&state)], owner, viewer);
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
     httpd_resp_set_type(r, "text/plain; charset=utf-8");
-    return httpd_resp_sendstr(r, names[atomic_load(&state)]);
+    return httpd_resp_sendstr(r, result);
 }
 
 static esp_err_t busy(httpd_req_t *r)
@@ -182,6 +193,8 @@ static esp_err_t scan(httpd_req_t *r)
 static esp_err_t save(httpd_req_t *r)
 {
     if (!intended(r)) return httpd_resp_send_err(r, HTTPD_403_FORBIDDEN, "Forbidden");
+    char id[CUBEE_TRIAL_ID_SIZE];
+    if (!read_trial(r, id)) return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Invalid trial id");
     char body[320];
     if (!r->content_len || r->content_len > sizeof(body))
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "Invalid length");
@@ -205,6 +218,8 @@ static esp_err_t save(httpd_req_t *r)
         free(c);
         return busy(r);
     }
+    // 仅已成功取得试连窗口的请求可以改写所属标识，409 不得覆盖原请求。
+    memcpy(owner, id, sizeof(owner));
     if (xTaskCreate(trial, "cubee_trial", 6144, c, 3, NULL) != pdPASS) {
         free(c);
         state = CUBEE_WIFI_FAILED;
@@ -249,6 +264,7 @@ esp_err_t cubee_provisioning_start(const cubee_provisioning_config_t *config)
         (wifi.ap.authmode != WIFI_AUTH_WPA_WPA2_PSK && wifi.ap.authmode != WIFI_AUTH_WPA2_PSK &&
          wifi.ap.authmode != WIFI_AUTH_WPA3_PSK &&
          wifi.ap.authmode != WIFI_AUTH_WPA2_WPA3_PSK)) return ESP_ERR_INVALID_STATE;
+    owner[0] = 0;
     cfg = *config;
     esp_err_t err;
     if (!cfg.trial) {

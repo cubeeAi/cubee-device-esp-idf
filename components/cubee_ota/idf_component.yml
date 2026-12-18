@@ -1,4 +1,4 @@
-version: "0.2.0"
+version: "0.2.1"
 description: "Cubee Signed firmware upgrades for ESP-IDF"
 targets:
   - esp32c3

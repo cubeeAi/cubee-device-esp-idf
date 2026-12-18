@@ -1,6 +1,6 @@
 # Cubee ESP32 设备接入 SDK
 
-`cubee_device` **v0.2.0** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
+`cubee_device` **v0.2.1** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
 
 这一版供已有 MQTT 客户端的产品接入。SDK 处理重连决策、双订阅状态、组包、命令校验分派、有限去重及两阶段回执。产品继续管理 Wi-Fi、出厂身份、TLS、MQTT 客户端、物模型、属性发送与配置请求。示例通过本地事件演示交接，不建立网络连接，不操作硬件。
 
@@ -14,6 +14,12 @@
 | 掉线原因与恢复事件 | `cubee_net_diag` | [网络诊断 API](components/cubee_net_diag/include/cubee_net_diag.h) |
 | 热点配网、试连和保存 | `cubee_provisioning` | [配网 API](components/cubee_provisioning/include/cubee_provisioning.h) · [离线页面](components/cubee_provisioning/cubee_setup.html) |
 
+### 从 v0.2.0 升级
+
+- 普通命令在重放接单时收到异步完成通知，释放发送权后会再次唤醒业务任务。继续使用原有 `wake` 和 `poll`，不要重复执行硬件动作。桌宠低延迟参数保持不变。
+- OTA 将本地镜像确认与联网补报分开。连续下发时复用相同任务的接单结果，其他任务返回 `BUSY`。普通启动版本的 PUBACK 不阻塞首次升级，未结算的升级仍按终态、版本顺序确认。保留原分区和格式 1 的记录。
+- 内置配网页面自动关联每次试连。**自定义页面需同步更新**，`POST /save` 必须携带 `X-Cubee-Trial`，查询时沿用该编号。[请求约定和冲突处理](docs/optional.md#wi-fi-配网)见接入指南。
+
 ## 1. 添加依赖
 
 在消费工程的 `main/idf_component.yml` 固定 Git 版本。构建环境需要仓库只读权限。用环境已有的 Git 凭据管理器授权，不在 URL、源码或日志中放入访问令牌。
@@ -23,7 +29,7 @@ dependencies:
   cubee_device:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_device
-    version: "v0.2.0"
+    version: "v0.2.1"
 ```
 
 执行 `idf.py reconfigure`，核对组件解析版本和来源，并按消费项目规则保存求解器生成的 `dependencies.lock`。[Git 依赖语法](https://docs.espressif.com/projects/idf-component-manager/en/latest/reference/manifest_file.html#git-dependencies)支持固定 tag。仓库内的[纯 C 示例](examples/command/main/main.c)通过相对路径加载同一组件，适用于尚未发布的本地开发。
@@ -56,7 +62,7 @@ dependencies:
 4. 普通断线保留缓存，ESP-MQTT 负责已有 outbox 的重传。只有原客户端发件箱已确定销毁时才调用 `cubee_device_outbox_lost`，同时清理旧票据映射。恢复后 `poll` 按原业务身份、时间与序号先补未确认的接单，再补终态。传输确认不能代替执行结果。
 5. 专项接管路由先按 type 分流，避免同名回执跨路由重放。普通命令去重键为本机 `reqId`。预留或发送中的重投返回 `CUBEE_AGAIN`，不抢先宣告接单。已有结果的重投保持同一回执。收到 `CUBEE_FULL` 或传输失败不能忙等，留待容量恢复。记录淘汰或重启后不保证去重。
 
-| 限制 | v0.2.0 行为 |
+| 限制 | v0.2.1 行为 |
 | --- | --- |
 | 命令路由 | 最多 16 个，type 最多 64 字节，重复注册失败 |
 | 接收 | 单条 8192 字节，Topic 最多 256 字节，只接受本机两条精确路径；断线和坏片重置半包 |
@@ -97,6 +103,8 @@ for chip in esp32c3 esp32 esp32s3; do
     idf.py -B "build-$chip" -DIDF_TARGET="$chip" -DSDKCONFIG="build-$chip/sdkconfig" build
 done
 ```
+
+浏览器回归使用两个隔离页面，模拟并发提交、冲突、刷新、丢失响应及重试。在提供 Node.js、Playwright 和 Chromium 的开发环境从仓库根目录执行 `node tests/provisioning.cjs`。默认使用 Playwright 自带浏览器，可通过 `CUBEE_CHROMIUM` 指定本地 Chromium 可执行文件。请求全部在内存中处理，无需设备或外部服务。
 
 主机回归覆盖 C 链接、完整分片与拒绝边界、并发重投、异步句柄、发件箱失败与丢失、缓存淘汰、旧会话隔离及恢复预算。芯片示例的编译和模拟回执不代表真实 MQTT 联调、产品镜像内存验收或实机时延测试通过。
 

@@ -26,9 +26,9 @@ def main():
     env = os.environ.copy()
     env['PATH'] = str(Path(compiler).parent) + os.pathsep + env['PATH']
 
-    def run(command, capture=False):
+    def run(command, capture=False, timeout=None):
         """执行有限的构建或测试命令；失败保留诊断并退出。"""
-        result = subprocess.run([str(item) for item in command], env=env,
+        result = subprocess.run([str(item) for item in command], env=env, timeout=timeout,
                                 stdout=subprocess.PIPE if capture else None,
                                 stderr=subprocess.STDOUT if capture else None)
         if result.returncode:
@@ -64,7 +64,8 @@ def main():
         if group != 'protocol':
             sources += [source / 'cubee_ota_verify.c'] + objects
         run(common + sources + ['-o', executable], capture=True)
-        run([executable] + ([] if group == 'protocol' else [fixture]))
+        # 真实 worker 通过模拟队列退回，异常调度不得让主机测试无限阻塞。
+        run([executable] + ([] if group == 'protocol' else [fixture]), timeout=60)
 
 
 if __name__ == '__main__':

@@ -62,9 +62,27 @@ static void credentials(void)
     assert(!cubee_parse_credentials(max, n, &c));
 }
 
+// 两台手机同时提交时，只有取得试连窗口的页面可以将保存结果归为自己的成功。
+static void trial_ownership(void)
+{
+    const char *a = "0123456789abcdef0123456789abcdef";
+    const char *b = "ffffffffffffffffffffffffffffffff";
+    assert(cubee_trial_id_valid(a) && cubee_trial_id_valid(b));
+    assert(!cubee_trial_id_valid(NULL) && !cubee_trial_id_valid("") && !cubee_trial_id_valid(a + 1));
+    assert(!cubee_trial_id_valid("0123456789abcdef0123456789abcdeg"));
+    assert(!strcmp(cubee_trial_status("connecting", a, b), "other_busy"));
+    assert(!strcmp(cubee_trial_status("saved", a, b), "other_saved"));
+    assert(!strcmp(cubee_trial_status("saved", a, NULL), "other_saved"));
+    assert(!strcmp(cubee_trial_status("saved", a, a), "saved"));
+    assert(!strcmp(cubee_trial_status("failed", a, b), "idle"));
+    assert(!strcmp(cubee_trial_status("save_failed", a, a), "save_failed"));
+    assert(!strcmp(cubee_trial_status("closed", a, b), "closed"));
+}
+
 int main(void)
 {
     diagnostics();
     credentials();
+    trial_ownership();
     puts("PASS network diagnostics and provisioning form");
 }

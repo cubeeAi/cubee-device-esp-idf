@@ -238,6 +238,36 @@ void asynchronous()
     assert(f.changes == 1 && f.actions == 1);
 }
 
+// 重发 ACCEPTED 的发送权与异步完成交错时，最后释放发送权的一方必须唤醒 worker。
+// 暂停发送回调固定交错顺序，不用睡眠或计时阈值推测结果。
+void completion_during_replay()
+{
+    for (bool fail_replay : {false, true}) {
+        Fixture f;
+        f.async = true;
+        assert(f.input(wire("work")) == CUBEE_OK);
+        assert(cubee_device_poll(f.d) == CUBEE_OK);
+        const auto wakes = f.wakes;
+        f.entered = false;
+        f.pause = true;
+        f.fail = fail_replay;
+        std::thread replay([&] {
+            assert(f.input(wire("work")) == (fail_replay ? CUBEE_SEND_FAILED : CUBEE_REPLAY));
+        });
+        while (!f.entered) std::this_thread::yield();
+        assert(cubee_device_complete(f.d, f.handle, CUBEE_DONE) == CUBEE_SEND_FAILED);
+        assert(cubee_device_poll(f.d) == CUBEE_AGAIN);
+        f.pause = false;
+        replay.join();
+        assert(f.wakes == wakes + 1 && !f.changes);
+        f.fail = false;
+        assert(cubee_device_poll(f.d) == CUBEE_OK);
+        assert(f.sent.size() == 3 && f.sent[0] == f.sent[1] && f.changes == 1 && f.actions == 1);
+        assert(cubee_device_poll(f.d) == CUBEE_AGAIN);
+        assert(f.input(wire("work")) == CUBEE_REPLAY && f.wakes == wakes + 1);
+    }
+}
+
 // 前四个任务占满在途预算。完成后可再接单，但未获传输确认的记录不能被淘汰。
 void capacity()
 {
@@ -327,6 +357,7 @@ int main()
     invalid();
     failures();
     asynchronous();
+    completion_during_replay();
     capacity();
     failed_eviction();
     interrupted();

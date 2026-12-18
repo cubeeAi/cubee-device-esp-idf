@@ -26,6 +26,7 @@ typedef enum {
 } cubee_provisioning_state_t;
 
 // 以下生命周期操作由单一产品任务串行调用。关闭后再恢复网络或重启。
+// 内置页自动关联试连编号。自定义页面须在 POST /save 和后续状态查询使用同一 X-Cubee-Trial。
 esp_err_t cubee_provisioning_start(const cubee_provisioning_config_t *config);
 cubee_provisioning_state_t cubee_provisioning_state(void);
 // 试连尚未收尾时返回 ESP_ERR_INVALID_STATE，稍后重试。仅停止配网服务，热点由产品关闭。

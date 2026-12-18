@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,13 @@ static unsigned written;
 static char http_body = 'A';
 static char messages[128][OTA_EVENT_BYTES];
 static bool message_events[128];
+// 调用真实 worker，在空闲等待点退回测试线程，避免只测手动串行调用的内部函数。
+static jmp_buf idle;
+static bool running_worker, hold_version;
+static const char *during_write, *during_reboot;
+static bool final_reply_tracked;
+static uint32_t version_ticket;
+static void (*worker_entry)(void *);
 
 /** @brief 从固定测试分区提取索引，保证擦写只影响非运行槽位。 */
 static int slot_index(const esp_partition_t *partition) { assert(partition == &partitions[0] || partition == &partitions[1]); return partition == &partitions[1]; }
@@ -51,6 +59,17 @@ QueueHandle_t xQueueCreate(unsigned capacity, unsigned size)
     return q;
 }
 void vQueueDelete(QueueHandle_t q) { free(q); }
+// 用锁状态检查最终关闸期间不会再接收等待重启即丢失的任务。
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return calloc(1, sizeof(int)); }
+void vSemaphoreDelete(SemaphoreHandle_t lock) { free(lock); }
+int xSemaphoreTake(SemaphoreHandle_t lock, unsigned timeout)
+{
+    (void)timeout;
+    if (*lock) return 0;
+    *lock = 1;
+    return pdTRUE;
+}
+int xSemaphoreGive(SemaphoreHandle_t lock) { assert(*lock); *lock = 0; return pdTRUE; }
 int xQueueSend(QueueHandle_t q, const void *value, unsigned timeout)
 {
     assert(timeout == 0);
@@ -60,15 +79,24 @@ int xQueueSend(QueueHandle_t q, const void *value, unsigned timeout)
 }
 int xQueueReceive(QueueHandle_t q, void *value, unsigned timeout)
 {
+    if (running_worker && q == g_requests && !q->count && timeout) {
+        // 已经从恢复流程转入常驻任务，下一轮不得再次生成恢复终态。
+        worker_entry = ota_worker;
+        longjmp(idle, 1);
+    }
     if (!q->count) { monotonic_ms += timeout; return 0; }
     memcpy(value, q->items, q->size);
     memmove(q->items, q->items + q->size, q->size * --q->count);
     return pdTRUE;
 }
 /** @brief 检查 worker 配置，测试显式调用真实执行函数。 */
-int xTaskCreate(void (*task)(void *), const char *name, uint32_t stack, void *arg, unsigned priority, TaskHandle_t *handle) { (void)task; (void)name; (void)arg; (void)handle; assert(stack >= 12288 && priority == 4); return pdPASS; }
+int xTaskCreate(void (*task)(void *), const char *name, uint32_t stack, void *arg, unsigned priority, TaskHandle_t *handle) { worker_entry = task; (void)name; (void)arg; (void)handle; assert(stack >= 12288 && priority == 4); return pdPASS; }
 /** @brief 推进模拟时间，不执行真实睡眠。 */
-void vTaskDelay(unsigned ticks) { monotonic_ms += ticks; }
+void vTaskDelay(unsigned ticks)
+{
+    if (running_worker && !connected) longjmp(idle, 1);
+    monotonic_ms += ticks;
+}
 /** @brief 返回设备实际运行的槽位。 */
 const esp_partition_t *esp_ota_get_running_partition(void) { return &partitions[active_slot]; }
 /** @brief 返回非活动槽位，禁止下载覆盖当前应用。 */
@@ -90,7 +118,11 @@ esp_err_t esp_ota_mark_app_invalid_rollback_and_reboot(void) { return ESP_FAIL; 
 /** @brief 擦除目标槽位，强制验证不擦写当前运行应用。 */
 esp_err_t esp_ota_begin(const esp_partition_t *partition, size_t size, esp_ota_handle_t *handle) { int slot = slot_index(partition); assert(slot != active_slot && size == 100000); memset(images[slot], 0, 100000); written = 0; *handle = (unsigned)slot + 1; return ESP_OK; }
 /** @brief 写入模拟目标槽位并统计实际擦写路径。 */
-esp_err_t esp_ota_write(esp_ota_handle_t handle, const void *buffer, size_t size) { assert(handle - 1 != (unsigned)active_slot && written + size <= 100000); memcpy(images[handle - 1] + written, buffer, size); written += (unsigned)size; ++write_count; return ESP_OK; }
+esp_err_t esp_ota_write(esp_ota_handle_t handle, const void *buffer, size_t size) { if (during_write) {
+        assert(cubee_ota_submit(during_write, strlen(during_write)));
+        during_write = NULL;
+    }
+    assert(handle - 1 != (unsigned)active_slot && written + size <= 100000); memcpy(images[handle - 1] + written, buffer, size); written += (unsigned)size; ++write_count; return ESP_OK; }
 /** @brief 完整写入后验证 ESP-IDF 收尾入口被调用。 */
 esp_err_t esp_ota_end(esp_ota_handle_t handle) { (void)handle; assert(written == 100000); return ESP_OK; }
 /** @brief 写入失败时取消句柄，不修改启动选择。 */
@@ -102,7 +134,11 @@ bool esp_secure_boot_enabled(void) { return false; }
 /** @brief 模拟真实启动原因。 */
 int esp_reset_reason(void) { return ESP_RST_POWERON; }
 /** @brief 记录重启请求，测试接着模拟新固件或旧槽位的下一次启动。 */
-void esp_restart(void) { ++restart_count; }
+void esp_restart(void)
+{
+    assert(!g_requests->count && !cubee_ota_submit(g_ota.command, strlen(g_ota.command)));
+    ++restart_count;
+}
 /** @brief HTTPS 证书包替身。 */
 int esp_crt_bundle_attach(void *config) { (void)config; return 0; }
 /** @brief 验证下载只使用证书校验和禁止重定向的 HTTPS 配置。 */
@@ -140,7 +176,16 @@ static bool enqueue(void *ctx, uint64_t generation, cubee_ota_kind_t kind, const
     assert(generation == 12 && publish_count < 128 && strlen(text) < OTA_EVENT_BYTES);
     strcpy(messages[publish_count], text);
     message_events[publish_count++] = kind == CUBEE_OTA_EVENT;
-    if (kind == CUBEE_OTA_VERSION) ++snapshot_count;
+    if (kind == CUBEE_OTA_VERSION) {
+        ++snapshot_count;
+        version_ticket = ticket;
+        if (hold_version) return true;
+    }
+    if (during_reboot && kind == CUBEE_OTA_EVENT && strstr(text, "REBOOTING")) {
+        assert(cubee_ota_submit(during_reboot, strlen(during_reboot)));
+        during_reboot = NULL;
+    }
+    if (kind == CUBEE_OTA_ACK && strstr(text, "BUSY") && ticket) final_reply_tracked = true;
     cubee_ota_puback(stale ? 11 : generation, ticket);
     return true;
 }
@@ -155,6 +200,7 @@ static const cubee_ota_config_t config = {
 /** @brief 清除 RAM 模拟真实重启；持久化任务与设备身份保持原值。 */
 static void reboot_ram(void)
 {
+    vSemaphoreDelete(g_submit_gate);
     free(g_requests); free(g_publish_acks); g_requests = NULL; g_publish_acks = NULL;
     g_reserved = false;
     g_acceptance = (receipt_t){0};
@@ -166,6 +212,10 @@ static void reboot_ram(void)
 /** @brief 重置每组测试，并保留已迁移的设备身份。 */
 static void reset_case(void)
 {
+    hold_version = false;
+    during_write = during_reboot = NULL;
+    final_reply_tracked = false;
+    version_ticket = 0;
     deny = stale = unhealthy = false; record_exists = false; commit_failure = false; corrupt_body = false; connected = true; http_status = 200;
     publish_count = write_count = activate_count = restart_count = valid_count = snapshot_count = commits = 0;
     active_slot = boot_slot = 0; http_body = 'A'; monotonic_ms = 0; utc_seconds_test = 1790992801;
@@ -402,10 +452,152 @@ static void test_adapter(const char *command)
     puts("PASS: bounded handoff, session, exclusion, self-test and version reporting");
 }
 
+// 仅从 IDF 替身中的空闲等待退回，所有原文、安装计划和 HTTP 句柄已经释放。
+static void run_worker(void)
+{
+    running_worker = true;
+    if (!setjmp(idle)) worker_entry(NULL);
+    running_worker = false;
+}
+
+// 真实自检成功但平台离线。设备必须能重新配网，恢复后再按顺序补报。
+static void test_offline_boot(const char *command)
+{
+    reset_case();
+    receive_command(command, strlen(command));
+    execute_install();
+    active_slot = 1;
+    image_states[1] = ESP_OTA_IMG_PENDING_VERIFY;
+    connected = false;
+    utc_seconds_test = 0;
+    reboot_ram();
+    run_worker();
+    assert(valid_count == 1 && !cubee_ota_busy() && !cubee_ota_version_report_ready());
+    assert(stored_record.phase == OTA_REBOOTING);
+    unsigned start = publish_count;
+    connected = true;
+    utc_seconds_test = 1790992802;
+    run_worker();
+    assert(stored_record.phase == OTA_TERMINAL && cubee_ota_version_report_ready());
+    assert(publish_count == start + 2 && strstr(messages[start], "SUCCESS"));
+    assert(strstr(messages[start + 1], "versionInfo") && activate_count == 1);
+    // 已核对来源镜像的启动回滚也允许本地配网，恢复报告仍需先于版本。
+    reset_case();
+    receive_command(command, strlen(command));
+    execute_install();
+    image_states[1] = ESP_OTA_IMG_ABORTED;
+    connected = false;
+    reboot_ram();
+    assert(!cubee_ota_busy() && !cubee_ota_version_report_ready());
+    assert(!strcmp(g_recovery_status, "ROLLED_BACK"));
+    connected = true;
+    hold_version = true;
+    run_worker();
+    assert(!cubee_ota_busy() && !cubee_ota_version_report_ready());
+    assert(strstr(messages[publish_count - 3], "ROLLBACKING"));
+    assert(strstr(messages[publish_count - 2], "ROLLED_BACK"));
+    assert(strstr(messages[publish_count - 1], "versionInfo"));
+    const unsigned before_confirmation = publish_count;
+    cubee_ota_puback(12, version_ticket);
+    run_worker();
+    assert(cubee_ota_version_report_ready() && publish_count == before_confirmation);
+
+    // 自检未通过且回滚失败时，不能误判为已经安全恢复。
+    reset_case();
+    receive_command(command, strlen(command));
+    execute_install();
+    active_slot = 1;
+    image_states[1] = ESP_OTA_IMG_PENDING_VERIFY;
+    unhealthy = true;
+    connected = false;
+    reboot_ram();
+    assert(!valid_count && cubee_ota_busy() && !cubee_ota_version_report_ready());
+    puts("PASS: offline boot unlocks provisioning before ordered terminal and version replay");
+}
+
+// 两个合法任务先后进入同一队列，以及下载中重投。第二个请求不能留在易失队列里等重启。
+static void test_worker_requests(const char *command)
+{
+    cJSON *root = cubee_ota_json_parse(command, strlen(command));
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "reqId");
+    cJSON_DeleteItemFromObjectCaseSensitive(payload, "reqId");
+    assert(cJSON_AddStringToObject(root, "reqId", "second") && cJSON_AddStringToObject(payload, "reqId", "second"));
+    // 同一任务刷新投递身份，只更新接单绑定，不能按另一任务拒绝或重刷。
+    char *delivery = cJSON_PrintUnformatted(root);
+    assert(delivery);
+    reset_case();
+    assert(cubee_ota_submit(command, strlen(command)));
+    assert(cubee_ota_submit(delivery, strlen(delivery)));
+    run_worker();
+    assert(activate_count == 1 && restart_count == 1 && !strcmp(stored_record.req_id, "second"));
+    assert(strstr(messages[2], "ACCEPTED") && strstr(messages[2], "second"));
+    cJSON_free(delivery);
+
+    cJSON_DeleteItemFromObjectCaseSensitive(payload, "deviceTaskId");
+    assert(cubee_ota_json_add_integer(payload, "deviceTaskId", 9007199254740996LL));
+    char *other = cJSON_PrintUnformatted(root);
+    assert(other);
+    cJSON_Delete(root);
+    for (int late = 0; late <= 1; ++late) {
+        reset_case();
+        assert(cubee_ota_submit(command, strlen(command)));
+        const char *queued = late ? command : other;
+        assert(cubee_ota_submit(queued, strlen(queued)));
+        during_write = late ? other : command;
+        run_worker();
+        int accepts = 0, conflicts = 0;
+        for (unsigned i = 0; i < publish_count; ++i) {
+            if (strstr(messages[i], "ACCEPTED")) ++accepts;
+            if (strstr(messages[i], "second") && strstr(messages[i], "BUSY")) ++conflicts;
+        }
+        assert(restart_count == 1 && activate_count == 1 && accepts == 2 && conflicts == 1);
+        assert(!g_requests->count && !during_write);
+    }
+    reset_case();
+    during_reboot = other;
+    assert(cubee_ota_submit(command, strlen(command)));
+    run_worker();
+    assert(!during_reboot && final_reply_tracked && !g_publish_acks->count && restart_count == 1);
+    cJSON_free(other);
+    puts("PASS: competing commands get BUSY and matching redeliveries replay before reboot");
+}
+
+// 常规启动快照可以异步等确认，不能占用升级接单预算。迟到的版本票据不能确认安装。
+static void test_version_does_not_block(const char *command)
+{
+    reset_case();
+    hold_version = true;
+    run_worker();
+    assert(!monotonic_ms && snapshot_count == 1 && !cubee_ota_version_report_ready());
+    run_worker();
+    assert(snapshot_count == 1);
+    cubee_ota_puback(11, version_ticket);
+    run_worker();
+    assert(!cubee_ota_version_report_ready());
+    monotonic_ms += 5000;
+    run_worker();
+    assert(snapshot_count == 2 && !cubee_ota_version_report_ready());
+    cubee_ota_puback(12, version_ticket);
+    run_worker();
+    assert(cubee_ota_version_report_ready());
+    reset_case();
+    hold_version = true;
+    run_worker();
+    assert(cubee_ota_submit(command, strlen(command)));
+    run_worker();
+    assert(!monotonic_ms && activate_count == 1 && restart_count == 1);
+    assert(strstr(messages[1], "ACCEPTED"));
+    puts("PASS: delayed initial version PUBACK does not block admission");
+}
+
 /** @brief 运行实际 OTA、验签与摘要代码的集成回归，替身仅覆盖 SDK 和网络。 */
 int main(int argc, char **argv)
 {
     assert(argc == 2); char *command = load_command(argv[1], "valid.json");
+    test_offline_boot(command);
+    test_worker_requests(command);
+    test_version_does_not_block(command);
     test_adapter(command);
     test_upgrade_and_recovery(command); test_rollback(command); test_failures(command); test_interruption_and_outbox(command);
     test_redelivery_and_budget(command); test_boot_failure(command);
@@ -416,5 +608,5 @@ int main(int argc, char **argv)
     test_downgrade_and_recovery(downgrade); test_downgrade_failures(downgrade);
     command = load_command(argv[1], "downgrade-license.json"); test_downgrade_rejection(command); free(command);
     command = load_command(argv[1], "upgrade-both-operations.json"); test_ab_cycles(command, downgrade);
-    free(command); free(downgrade); puts("12 OTA runtime integration groups passed"); return 0;
+    free(command); free(downgrade); puts("15 OTA runtime integration groups passed"); return 0;
 }

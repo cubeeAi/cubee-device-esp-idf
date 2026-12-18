@@ -18,6 +18,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
 #include "nvs.h"
@@ -67,12 +68,22 @@ static ota_record_t g_ota;
 static nvs_handle_t g_ota_nvs;
 // 持久化记录由 OTA 任务独占。收包任务只传递拷贝，发布回调只投递票据。
 static QueueHandle_t g_requests;
+// 只在提交原文和最终切换启动槽之间互斥。MQTT 路径始终零等待。
+static SemaphoreHandle_t g_submit_gate;
+enum { REQUEST_LIMIT = 2 };
 static cubee_ota_config_t g_config;
 static cubee_version_t g_version;
 static uint32_t g_ticket;
 static bool g_reserved;
 typedef struct { uint64_t session; uint32_t ticket; } receipt_t;
 static receipt_t g_acceptance;
+// 空闲版本报告不占用安装确认流程，断线后仅追踪新会话的票据。
+static receipt_t g_snapshot;
+static int64_t g_snapshot_retry;
+static uint64_t g_report_session;
+// 关闭接单后只处理最后两条已交接原文，回执确认共用一个有限预算。
+static int64_t g_final_ack_until;
+static void process_waiting_requests(void);
 typedef struct { size_t length; char data[]; } request_t;
 static QueueHandle_t g_publish_acks;
 static atomic_bool g_ota_ready;
@@ -186,9 +197,15 @@ static bool wait_published(receipt_t expected, int64_t until_ms)
     if (!expected.ticket) return false;
     while (now_ms() < until_ms && session_id() == expected.session) {
         receipt_t r;
-        if (xQueueReceive(g_publish_acks, &r, pdMS_TO_TICKS(100)) == pdTRUE &&
-            r.session == expected.session && r.ticket == expected.ticket &&
-            session_id() == expected.session) return true;
+        if (xQueueReceive(g_publish_acks, &r, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (r.session == expected.session && r.ticket == expected.ticket &&
+                session_id() == expected.session) return true;
+        } else if (g_reserved && !g_storage_failed && !g_final_ack_until) {
+            // 网络慢时也要答复并发投递。新 reqId 的接单必须等待自己的确认。
+            process_waiting_requests();
+            if (g_storage_failed || (g_ota.phase == OTA_QUEUED && g_acceptance.ticket != expected.ticket))
+                return false;
+        }
     }
     return false;
 }
@@ -261,6 +278,8 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
     if (mbedtls_sha256_starts(&sha, 0) != 0) goto cleanup;
     uint32_t received = 0, reported_progress = 0;
     while (time_allowed(plan, until_ms)) {
+        process_waiting_requests();
+        if (g_storage_failed) goto cleanup;
         int64_t remaining = until_ms - now_ms();
         if (remaining <= 0 || esp_http_client_set_timeout_ms(http, (int)(remaining < 5000 ? remaining : 5000)) != ESP_OK) goto cleanup;
         int bytes = esp_http_client_read(http, (char *)buffer, 4096);
@@ -327,12 +346,20 @@ static void execute_install(void)
     while (time_allowed(plan, until_ms)) {
         if (!g_acceptance.ticket || g_acceptance.session != session_id())
             g_acceptance = publish(ack, CUBEE_OTA_ACK, true);
-        if (wait_published(g_acceptance, until_ms)) break;
+        receipt_t expected = g_acceptance;
+        if (wait_published(expected, until_ms)) break;
+        if (g_acceptance.ticket != expected.ticket) continue;
         g_acceptance = (receipt_t){0};
         vTaskDelay(pdMS_TO_TICKS(200));
     }
     if (!g_acceptance.ticket || !time_allowed(plan, until_ms)) {
         fail_execution("ACK_DELIVERY_FAILED", "接单尚未确认，禁止安装"); goto cleanup;
+    }
+    // 等待确认期间可能换绑请求并刷新 URL，仍须重新验证完整合同。
+    if (strcmp(plan->req_id, g_ota.req_id) &&
+        !cubee_ota_verify_command(command, strlen(command), &g_config, g_version.version, g_version.sha256,
+                                  utc_seconds(), plan, &error, &message)) {
+        fail_execution(error, message); goto cleanup;
     }
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
     if (target == NULL || target == esp_ota_get_running_partition() || strcmp(g_ota.target_slot, target->label) || plan->file_size > target->size) { fail_execution("INSUFFICIENT_SPACE", "没有足够的非活动升级槽位"); goto cleanup; }
@@ -345,14 +372,69 @@ static void execute_install(void)
         !enter_phase(OTA_REBOOTING, "REBOOTING", 90, until_ms) || !time_allowed(plan, until_ms)) {
         fail_execution("INSTALL_TIMEOUT", "激活前执行预算已耗尽或进度无法送达"); goto cleanup;
     }
-    if (g_storage_failed || esp_ota_set_boot_partition(target) != ESP_OK) { fail_execution("INSTALL_FAILED", "无法激活已验证的目标槽位"); goto cleanup; }
+    // 先关闭入口，再答复已经成功交接的所有请求，避免检查空队列与重启之间漏单。
+    // 此后 submit 立即返回 false，产品按专项路由的约定回复 BUSY。
+    if (xSemaphoreTake(g_submit_gate, pdMS_TO_TICKS(200)) != pdTRUE) {
+        fail_execution("INSTALL_FAILED", "无法关闭升级接单入口"); goto cleanup;
+    }
+    g_final_ack_until = now_ms() + 5000;
+    if (g_final_ack_until > until_ms) g_final_ack_until = until_ms;
+    process_waiting_requests();
+    g_final_ack_until = 0;
+    if (!time_allowed(plan, until_ms) || esp_ota_set_boot_partition(target) != ESP_OK) {
+        xSemaphoreGive(g_submit_gate);
+        if (!g_storage_failed) fail_execution("INSTALL_FAILED", "无法激活已验证的目标槽位");
+        goto cleanup;
+    }
     ESP_LOGI(TAG, "OTA verified; rebooting into %s", target->label);
-    free(plan); esp_restart(); return;
+    free(plan);
+    esp_restart();
+    xSemaphoreGive(g_submit_gate);
+    return;
 cleanup:
     free(plan);
 }
 
 static void receive_command(const char *command, size_t length);
+
+// 在升级任务的安全边界处理最多一轮队列。相同合同复用接单结果，
+// 冲突任务在切换分区之前明确拒绝，不启动第二个下载或扩大原执行预算。
+static void process_waiting_requests(void)
+{
+    request_t *r;
+    for (unsigned i = 0; i < REQUEST_LIMIT && xQueueReceive(g_requests, &r, 0) == pdTRUE; ++i) {
+        receive_command(r->data, r->length);
+        free(r);
+    }
+}
+
+// 仅在没有安装或进度等待时调用，此时发布队列里只可能有版本确认及失效票据。
+// 先检查迟到确认，再按 5 秒预算重发，避免把已到达的确认误判成超时。
+static bool snapshot_confirmed(void)
+{
+    receipt_t ack;
+    while (g_snapshot.ticket && xQueueReceive(g_publish_acks, &ack, 0) == pdTRUE) {
+        if (ack.ticket == g_snapshot.ticket && ack.session == g_snapshot.session &&
+            session_id() == ack.session) return true;
+    }
+    return false;
+}
+
+// 版本确认与升级命令共用工作任务，检查票据时始终零等待。
+// 上次真实升级尚未结算时，admit 仍会保留原任务的进度和关键版本屏障。
+static void service_version(void)
+{
+    uint64_t session = session_id();
+    if (!session) return;
+    if (g_snapshot.session != session) g_snapshot_retry = 0;
+    if (snapshot_confirmed()) g_version_pending = false;
+    else if (now_ms() >= g_snapshot_retry) {
+        g_snapshot = publish_version();
+        if (!g_snapshot.session) g_snapshot.session = session;
+        g_snapshot_retry = now_ms() + 5000;
+        if (snapshot_confirmed()) g_version_pending = false;
+    }
+}
 
 // 仅从工作任务调用。首次同步、重连、终态重投均先清空持久化进度再报告版本。
 static void service_reports(void)
@@ -361,23 +443,23 @@ static void service_reports(void)
     if (g_replay_terminal) {
         if (!wait_published(publish(g_ota.terminal_event, CUBEE_OTA_EVENT, true), now_ms() + 5000)) return;
         g_replay_terminal = false;
+        g_snapshot = (receipt_t){0};
     }
-    if (g_version_pending && wait_published(publish_version(), now_ms() + 5000)) g_version_pending = false;
+    if (g_version_pending) service_version();
 }
 
 // 最多两份原文。阻塞等队列会在收到命令时立即唤醒，不给普通控制引入轮询延时。
 static void ota_worker(void *arg)
 {
     (void)arg;
-    uint64_t last_session = 0;
     while (true) {
         uint64_t session = session_id();
         if (!g_ota_ready || g_storage_failed || !session || !time_ready()) {
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
-        if (session != last_session) {
-            last_session = session;
+        if (session != g_report_session) {
+            g_report_session = session;
             g_replay_terminal = g_ota.used && g_ota.phase == OTA_TERMINAL &&
                                 !g_ota.event_count && g_ota.terminal_event[0];
             g_version_pending = true;
@@ -389,7 +471,10 @@ static void ota_worker(void *arg)
             receive_command(r->data, r->length);
             free(r);
         }
-        if (!g_storage_failed && g_ota.used && g_ota.phase == OTA_QUEUED) execute_install();
+        if (!g_storage_failed && g_ota.used && g_ota.phase == OTA_QUEUED) {
+            process_waiting_requests();
+            if (!g_storage_failed) execute_install();
+        }
     }
 }
 
@@ -447,6 +532,11 @@ static bool restore(void)
     void (*worker)(void *) = ota_worker;
     if (g_ota.used && g_ota.phase != OTA_TERMINAL) {
         g_ota_busy = true; g_version_pending = true;
+        // 本地镜像安全与平台补报分开处理。未校时、掉线时原记录保持不变，
+        // 但确认可用的镜像允许恢复配网，不能要求用户先联网才能修复联网。
+        bool source_running = strcmp(g_version.slot, g_ota.source_slot) == 0 &&
+            strcmp(g_version.version, g_ota.source_version) == 0 &&
+            strcmp(g_version.sha256, g_ota.source_sha) == 0;
         bool target_running = strcmp(g_version.slot, g_ota.target_slot) == 0;
         bool target_healthy = target_running && strcmp(g_version.version, g_ota.target_version) == 0 && strcmp(g_version.sha256, g_ota.target_sha) == 0 && g_config.self_test(g_config.ctx);
         esp_ota_img_states_t image_state;
@@ -458,12 +548,14 @@ static bool restore(void)
             g_recovery_error = "ROLLBACK_FAILED"; g_recovery_message = "新镜像自检失败且无法启动旧槽位";
         } else if (target_healthy && esp_ota_get_state_partition(running, &image_state) == ESP_OK &&
                    (image_state == ESP_OTA_IMG_VALID || (image_state == ESP_OTA_IMG_PENDING_VERIFY && esp_ota_mark_app_valid_cancel_rollback() == ESP_OK))) {
+            g_ota_busy = false;
             snprintf(g_recovery_status, sizeof(g_recovery_status), "SUCCESS"); snprintf(g_version.boot_reason, sizeof(g_version.boot_reason), "OTA_REBOOT");
         } else {
             const esp_partition_t *target = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, g_ota.target_slot);
             bool rolled_back = g_ota.phase == OTA_REBOOTING && target && esp_ota_get_state_partition(target, &image_state) == ESP_OK &&
                 (image_state == ESP_OTA_IMG_ABORTED || image_state == ESP_OTA_IMG_INVALID) &&
-                strcmp(g_version.slot, g_ota.source_slot) == 0 && strcmp(g_version.version, g_ota.source_version) == 0 && strcmp(g_version.sha256, g_ota.source_sha) == 0;
+                source_running;
+            if (source_running) g_ota_busy = false;
             snprintf(g_recovery_status, sizeof(g_recovery_status), "%s", rolled_back ? "ROLLED_BACK" : "FAILED");
             g_recovery_error = rolled_back ? "BOOT_VERIFY_FAILED" : "INTERRUPTED";
             g_recovery_message = rolled_back ? "新版本未通过启动确认，实际运行旧槽位" : "任务被断电或重启中断，保留实际运行版本";
@@ -498,8 +590,13 @@ bool cubee_ota_init(const cubee_ota_config_t *cfg)
         nvs_flash_init_partition("ota_state") != ESP_OK ||
         nvs_open_from_partition("ota_state", "ota", NVS_READWRITE, &g_ota_nvs) != ESP_OK) return false;
     g_publish_acks = xQueueCreate(8, sizeof(receipt_t));
-    g_requests = xQueueCreate(2, sizeof(request_t *));
-    if (!g_publish_acks || !g_requests || !restore()) {
+    g_requests = xQueueCreate(REQUEST_LIMIT, sizeof(request_t *));
+    g_submit_gate = xSemaphoreCreateMutex();
+    g_snapshot = (receipt_t){0};
+    g_snapshot_retry = 0;
+    g_report_session = 0;
+    if (!g_publish_acks || !g_requests || !g_submit_gate || !restore()) {
+        if (g_submit_gate) vSemaphoreDelete(g_submit_gate);
         if (g_publish_acks) vQueueDelete(g_publish_acks);
         if (g_requests) vQueueDelete(g_requests);
         nvs_close(g_ota_nvs);
@@ -524,6 +621,15 @@ static bool same_execution(const char *left, const char *right)
     bool equal = a && b && cJSON_Compare(a, b, true); cJSON_Delete(a); cJSON_Delete(b); return equal;
 }
 
+// 普通拒绝或重复接单由原有 outbox 负责。即将切换启动槽时已无下个报告阶段，
+// 在工作任务内限时等最后回执，避免刚入队就重启。断线时不伪造送达。
+static void publish_reply(const char *text)
+{
+    receipt_t reply = publish(text, CUBEE_OTA_ACK, g_final_ack_until != 0);
+    if (!reply.session || (g_final_ack_until && !wait_published(reply, g_final_ack_until)))
+        ESP_LOGE(TAG, "OTA reply delivery unavailable");
+}
+
 /** @brief 生成接受或拒绝回执；拒绝不改变已接收任务的阶段和恢复记录。 */
 static void send_ack(const char *req_id, bool ok, const char *code, const char *message)
 {
@@ -534,7 +640,7 @@ static void send_ack(const char *req_id, bool ok, const char *code, const char *
     cJSON_AddNumberToObject(root, "timestamp", (double)utc_ms());
     cJSON_AddNumberToObject(root, "seq", (double)now_ms());
     char *text = cJSON_PrintUnformatted(root);
-    if (text) publish(text, CUBEE_OTA_ACK, false);
+    if (text) publish_reply(text);
     cJSON_free(text); cJSON_Delete(root);
 }
 
@@ -567,9 +673,18 @@ static void admit(const char *command, size_t length, cJSON *root)
     if (strlen(req_id) >= sizeof(g_ota.req_id)) { send_ack(req_id, false, "BAD_PAYLOAD", "请求标识超过持久记录容量"); return; }
     if (!envelope_valid) { send_ack(req_id, false, "BAD_PAYLOAD", "OTA 请求身份或创建时间非法"); return; }
     if (!g_ota_ready || g_storage_failed) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 存储或运行镜像尚未就绪"); return; }
+    bool identical = g_ota.used && same_execution(command, g_ota.command);
+    if (!identical && g_ota_busy) {
+        int64_t task, attempt;
+        bool conflict = cubee_ota_json_integer(payload, "deviceTaskId", 1, INT64_MAX, &task) &&
+            cubee_ota_json_integer(payload, "attempt", 1, INT32_MAX, &attempt) &&
+            task == g_ota.device_task_id && attempt == g_ota.attempt;
+        send_ack(req_id, false, conflict ? "BAD_PAYLOAD" : "BUSY",
+                 conflict ? "同执行身份的安装计划发生冲突" : "已有 OTA 任务正在执行");
+        return;
+    }
     cubee_ota_plan_t *plan = calloc(1, sizeof(*plan));
     if (!plan) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 预检内存不足"); return; }
-    bool identical = g_ota.used && same_execution(command, g_ota.command);
     const char *code, *message;
     // 已持久化的相同执行合同直接重放接受结果；截止时间已过也不能用失败 ACK 终结原任务。
     if (!identical && !cubee_ota_verify_command(command, length, &g_config, g_version.version, g_version.sha256,
@@ -577,7 +692,7 @@ static void admit(const char *command, size_t length, cJSON *root)
         send_ack(req_id, false, code, message); goto cleanup;
     }
     if (identical) memcpy(plan->req_id, req_id, strlen(req_id) + 1);
-    if (!identical && (g_ota_busy || g_ota.event_count || g_version_pending)) {
+    if (!identical && g_ota.used && (g_ota.event_count || g_version_pending)) {
         send_ack(req_id, false, "BUSY", "已有 OTA 任务或终态报告尚未安全完成"); goto cleanup;
     }
     if (!identical && g_ota.used && plan->device_task_id == g_ota.device_task_id && plan->attempt <= g_ota.attempt) {
@@ -592,6 +707,9 @@ static void admit(const char *command, size_t length, cJSON *root)
             send_ack(req_id, false, "BUSY", "设备正在配网、重启或执行控制"); goto cleanup;
         }
         g_reserved = true;
+        g_ota_busy = true;
+        g_version_pending = false;
+        g_snapshot = (receipt_t){0};
         memset(&g_ota, 0, sizeof(g_ota)); g_ota.format = OTA_RECORD_FORMAT; g_ota.used = true; g_ota.phase = OTA_QUEUED;
         g_ota.task_id = plan->task_id; g_ota.device_task_id = plan->device_task_id; g_ota.package_id = plan->package_id;
         g_ota.attempt = plan->attempt; g_ota.file_size = plan->file_size;
@@ -599,7 +717,6 @@ static void admit(const char *command, size_t length, cJSON *root)
         snprintf(g_ota.source_version, sizeof(g_ota.source_version), "%s", g_version.version); snprintf(g_ota.source_sha, sizeof(g_ota.source_sha), "%s", g_version.sha256);
         snprintf(g_ota.source_slot, sizeof(g_ota.source_slot), "%s", g_version.slot); snprintf(g_ota.target_slot, sizeof(g_ota.target_slot), "%s", target->label);
         snprintf(g_ota.target_version, sizeof(g_ota.target_version), "%s", plan->target_version); snprintf(g_ota.target_sha, sizeof(g_ota.target_sha), "%s", plan->sha256);
-        g_ota_busy = true;
     }
     bool new_request = strcmp(g_ota.req_id, plan->req_id) != 0;
     snprintf(g_ota.req_id, sizeof(g_ota.req_id), "%s", plan->req_id);
@@ -615,8 +732,9 @@ static void admit(const char *command, size_t length, cJSON *root)
     const char *ack = g_ota.accepted_ack;
     if (saved) {
         if (replay_terminal) { g_replay_terminal = true; g_version_pending = true; }
-        if (g_ota.phase == OTA_QUEUED) g_acceptance = publish(ack, CUBEE_OTA_ACK, true);
-        else publish(ack, CUBEE_OTA_ACK, false);
+        if (g_ota.phase == OTA_QUEUED && (new_request || !g_acceptance.ticket))
+            g_acceptance = publish(ack, CUBEE_OTA_ACK, true);
+        else publish_reply(ack);
     }
     else send_ack(req_id, false, "SAFETY_LIMIT", "OTA 持久化失败，禁止安装");
 cleanup:
@@ -662,7 +780,11 @@ bool cubee_ota_submit(const char *wire, size_t length)
     r->length = length;
     memcpy(r->data, wire, length);
     r->data[length] = 0;
-    if (xQueueSend(g_requests, &r, 0) == pdTRUE) return true;
+    if (xSemaphoreTake(g_submit_gate, 0) == pdTRUE) {
+        bool queued = xQueueSend(g_requests, &r, 0) == pdTRUE;
+        xSemaphoreGive(g_submit_gate);
+        if (queued) return true;
+    }
     free(r);
     return false;
 }

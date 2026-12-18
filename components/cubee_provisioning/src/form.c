@@ -61,3 +61,20 @@ bool cubee_parse_credentials(const char *body, size_t len, cubee_credentials_t *
     }
     return !size || size >= 8;
 }
+
+// 只接受固定宽度的随机十六进制标识，拒绝截断、空标识碰撞与无效字符。
+bool cubee_trial_id_valid(const char *id)
+{
+    return id && strlen(id) == CUBEE_TRIAL_ID_SIZE - 1 &&
+           strspn(id, "0123456789abcdef") == CUBEE_TRIAL_ID_SIZE - 1;
+}
+
+// 不回传其他页面的试连结果。失败时允许新页面重新提交，不泄露先前错误。
+const char *cubee_trial_status(const char *state, const char *owner, const char *viewer)
+{
+    if (!strcmp(state, "closed") || !strcmp(state, "idle")) return state;
+    if (cubee_trial_id_valid(viewer) && !strcmp(owner, viewer)) return state;
+    if (!strcmp(state, "saved")) return "other_saved";
+    if (!strcmp(state, "connecting")) return "other_busy";
+    return "idle";
+}

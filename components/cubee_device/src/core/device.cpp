@@ -163,35 +163,37 @@ cubee_status_t publish(cubee_device_t &d, Record &r, uint64_t session, bool fina
         result = final ? r.result : CUBEE_DEFERRED;
     }
     const bool sent = emit(d, session, r.id, snapshot, result, ticket);
-    bool notify = false;
-    char id[129];
+    bool notify = false, committed = false;
+    char id[129] = {};
     {
         Guard lock(d.mutex);
         auto &ack = r.receipt[final];
         r.publishing = false;
         // 发送过程中可能发生客户端销毁。旧 outbox 的成功返回不能解锁新动作。
-        const bool committed = sent && (!ticket || ack.ticket == ticket);
-        if (!committed) {
+        committed = sent && (!ticket || ack.ticket == ticket);
+        if (committed) {
+            ack.submitted = true;
+            if (r.state == State::Reserved) {
+                r.state = State::Queued;
+                notify = d.link.signals.mqtt_ready;
+            }
+            if (final && result == CUBEE_DONE && !r.notified) {
+                r.notified = true;
+                std::strcpy(id, r.id);
+            }
+        } else if (previous) {
             // 接单失败不能缩短此前的去重窗口。旧槽仅含已确认的终态，无在途资源。
-            if (previous) r = std::move(*previous);
-            return CUBEE_SEND_FAILED;
+            r = std::move(*previous);
         }
-        ack.submitted = true;
-        if (r.state == State::Reserved) {
-            r.state = State::Queued;
-            notify = d.link.signals.mqtt_ready;
-        }
-        if (final && result == CUBEE_DONE && !r.notified) {
-            r.notified = true;
-            std::strcpy(id, r.id);
-        } else {
-            id[0] = 0;
-        }
+        // 重放接单期间 complete 只能冻结终态。原接单已交接时，无论重放成败，
+        // 都由释放发送权的一方唤醒 worker。终态入队失败仍等容量恢复，避免忙重试。
+        if (!final && !previous && r.state == State::Finished && r.receipt[0].submitted &&
+            !r.receipt[1].submitted && d.link.signals.mqtt_ready) notify = true;
     }
     // DONE 交接后才允许触发普通增量。产品回调可以查询当前连接，不持锁调用。
     if (*id && d.config.after_done) d.config.after_done(d.config.ctx, id);
     if (notify && d.config.wake) d.config.wake(d.config.ctx);
-    return CUBEE_OK;
+    return committed ? CUBEE_OK : CUBEE_SEND_FAILED;
 }
 
 // 受保护记录包含执行中的命令和未确认终态。只按接单顺序回收已确认记录。

@@ -38,12 +38,26 @@ const $=id=>document.getElementById(id);
 const wifi='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8.5 16a5.5 5.5 0 0 1 7 0"/><circle cx="12" cy="20" r="1"/></svg>';
 const lock='<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>';
 let secured=null,scanning=false,locked=false;
+// 每次试连生成独立编号。刷新只恢复本页编号，绝不把密码放入浏览器存储。
+const trialKey='cubee.wifi.trial';
+let trialId='';
+try{trialId=sessionStorage.getItem(trialKey)||''}catch{}
+function remember(id){
+  trialId=id;
+  try{sessionStorage.setItem(trialKey,id)}catch{}
+}
+function newTrial(){
+  const bytes=crypto.getRandomValues(new Uint8Array(16));
+  remember(Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''));
+}
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 // 设备热点切换信道时可能短暂断开，每次等待都有上限。
 async function request(url,options={},ms=3000){
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),ms);
   try{
-    const response=await fetch(url,{cache:'no-store',headers:{'X-Cubee-Provision':'1'},
+    const headers={'X-Cubee-Provision':'1'};
+    if(trialId&&url!=='/scan')headers['X-Cubee-Trial']=trialId;
+    const response=await fetch(url,{cache:'no-store',headers,
       ...options,signal:controller.signal});
     if(!response.ok)throw Error(String(response.status));
     return await response.text();
@@ -55,6 +69,14 @@ function lockForm(value){
   if(scanning)$('save').disabled=$('refresh').disabled=true;
 }
 function feedback(state){
+  if(state==='other_saved'||state==='other_busy'||state==='conflict'){
+    lockForm(state==='other_saved');
+    $('status').textContent=state==='other_saved'?'设备已由其他页面完成配网。':'配网窗口正在使用中。';
+    $('message').textContent=state==='other_saved'?'其他页面已保存网络，本页面未确认保存。':
+      '其他页面正在配网或已完成配网，本次未提交。请刷新后再试。';
+    $('save').textContent=state==='other_saved'?'配网已结束':'连接并保存';
+    return;
+  }
   if(['failed','save_failed','saved','closed'].includes(state))$('status').textContent=state==='saved'?'设备已完成配网':'选择附近网络，或手动输入 Wi-Fi 名称。';
   const messages={connecting:'正在试连，等待路由器分配 IP…',failed:'连接失败，请检查网络名称、密码和信号。',save_failed:'已连上 Wi-Fi，但保存失败，请重试。',saved:'Wi-Fi 已连接并保存，可以关闭此页面。',closed:'配网窗口已关闭。'};
   lockForm(['saved','closed','connecting'].includes(state));
@@ -69,7 +91,7 @@ async function follow(){
   while(Date.now()<end){
     try{
       const state=await request('/wifi/status');
-      if(['failed','save_failed','saved','closed'].includes(state)){feedback(state);return}
+      if(['failed','save_failed','saved','closed','other_busy','other_saved'].includes(state)){feedback(state);return}
       if(state==='idle')break;
     }catch{ $('message').textContent='设备热点暂时断开，正在重新查询试连结果…'; }
     await pause(800);
@@ -118,13 +140,17 @@ $('form').addEventListener('submit',async event=>{
   if(!ssid||bytes.encode(ssid).length>32){$('message').textContent='Wi-Fi 名称需为 1～32 字节。';$('ssid').focus();return;}
   const length=bytes.encode(password).length;
   if((secured&&!password)||(password&&!((length>=8&&length<=63)||/^[0-9a-fA-F]{64}$/.test(password)))){$('message').textContent='请输入正确的 Wi-Fi 密码（8～63 字节，或 64 位十六进制密钥）。';$('pass').focus();return;}
+  try{newTrial()}catch{$('message').textContent='无法生成试连编号，请换用支持的浏览器。';return}
   feedback('connecting');
   try{
     const state=await request('/save',{method:'POST',body:new URLSearchParams({ssid,pass:password})},5000);
     if(state==='connecting')await follow();
     else feedback(state);
   }catch(error){
+    // 409 表示本次提交未获受理，绝不跟随其他页面的全局结果。
+    if(error.message==='409'){remember('');feedback('conflict');return}
     if(error.message==='400'){feedback('failed');return}
+    if(/^\d{3}$/.test(error.message)){feedback('idle');$('message').textContent='提交失败，请刷新后重试。';return}
     await follow();
   }
 });
@@ -135,6 +161,7 @@ async function start(){
     const state=await request('/wifi/status');
     if(state==='connecting'){ $('status').textContent='正在查询试连进度';await follow();return }
     feedback(state);
+    if(state==='other_saved'||state==='other_busy')return;
     if(locked){$('status').textContent='配网已结束';return}
   }catch{lockForm(false)}
   await scan();
