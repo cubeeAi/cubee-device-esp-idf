@@ -1,9 +1,11 @@
 # 选配组件接入
 
-目标为 ESP-IDF 5.5.3 的 ESP32、ESP32-C3 和 ESP32-S3。按产品能力从下表选择。每一行在产品的 `main/idf_component.yml` 里对应一个 Git 子目录，所有条目使用同一 tag。只使用其中一项也可以独立构建。
+目标为 ESP-IDF 5.5.3 的 ESP32、ESP32-C3 和 ESP32-S3。按产品能力从下表选择。每一行在产品的 `main/idf_component.yml` 里对应一个 Git 子目录，所有条目使用同一 tag。只使用其中一项也可以独立构建。新产品可直接[生成独立消费工程](product.md)。
 
 | 组件 | 何时引入 | 依赖的其他 Cubee 组件 |
 | --- | --- | --- |
+| [cubee_identity](../components/cubee_identity/include/cubee_identity.h) | 从只读出厂分区验证身份和端点 | 无 |
+| [cubee_session](../components/cubee_session/include/cubee_session.h) | 由 SDK 管理 TLS、双订阅、收发和重连 | cubee_device |
 | [cubee_device](../components/cubee_device/include/cubee_device.h) | 普通命令与专有路由 | 无 |
 | [cubee_version](../components/cubee_version/include/cubee_version.h) | 独立上报运行固件和启动信息 | 无 |
 | [cubee_ota](../components/cubee_ota/include/cubee_ota.h) | 带验签和启动回滚的主固件升级 | cubee_version |
@@ -17,11 +19,11 @@ dependencies:
   cubee_ota:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_ota
-    version: "v0.3.0"
+    version: "v0.4.0"
   cubee_provisioning:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_provisioning
-    version: "v0.3.0"
+    version: "v0.4.0"
 ```
 
 保留产品原来的分区、凭据与控制策略。固件接入和回退应一起变更 manifest、锁文件、构建配置与适配代码。避免把整个 SDK 的 `components` 加到自动发现路径，否则全量构建可能会触发未选功能的要求。

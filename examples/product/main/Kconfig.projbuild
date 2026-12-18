@@ -1,0 +1,7 @@
+menu "Cubee product"
+    config CUBEE_PRODUCT_KEY
+        string "Expected product key"
+        default ""
+        help
+            Match the product key in factory_nvs. Leave empty to stay offline.
+endmenu

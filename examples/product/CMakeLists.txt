@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;../../profiles/session.defaults;../../profiles/deskpet.defaults")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+project(cubee_product)

@@ -1,0 +1,6 @@
+# 仅供新建 4 MiB 工程。已有设备不可套用本表，不提供量产身份或刷写脚本。
+# Name, Type, SubType, Offset, Size, Flags
+nvs,data,nvs,0x9000,0x5000,
+phy_init,data,phy,0xe000,0x1000,
+factory_nvs,data,nvs,0xf000,0x6000,readonly
+factory,app,factory,0x20000,0x3e0000,

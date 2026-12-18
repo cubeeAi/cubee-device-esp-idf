@@ -34,3 +34,11 @@ portal=components/cubee_provisioning/src
 cc -std=c11 "${flags[@]}" -Icomponents/cubee_net_diag/include -I"$portal" \
     "$portal/form.c" tests/optional.c -o "$out/optional"
 "$out/optional"
+# 模拟出厂存储和客户端事件，链接真实协议核心、身份读取和会话组件。
+cc -std=c11 "${flags[@]}" -Itests/adapter_stubs -Icomponents/cubee_identity/include \
+    components/cubee_identity/src/identity.c tests/identity.c -o "$out/identity"
+"$out/identity"
+"${cxx[@]}" -Itests/adapter_stubs -Icomponents/cubee_session/include \
+    tests/session.cpp components/cubee_session/src/session.cpp "${objects[@]}" -o "$out/session"
+timeout 30 "$out/session"
+python3 tests/products.py

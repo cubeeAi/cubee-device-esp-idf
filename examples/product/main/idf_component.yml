@@ -1,0 +1,5 @@
+dependencies:
+  cubee_identity:
+    path: "../../../components/cubee_identity"
+  cubee_session:
+    path: "../../../components/cubee_session"

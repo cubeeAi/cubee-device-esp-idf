@@ -1,0 +1,9 @@
+# 仅供新建 4 MiB 双槽产品。量产前核对 bootloader、身份分区和 OTA 记录容量。
+# Name, Type, SubType, Offset, Size, Flags
+nvs,data,nvs,0x9000,0x5000,
+otadata,data,ota,0xe000,0x2000,
+phy_init,data,phy,0x10000,0x1000,
+factory_nvs,data,nvs,0x11000,0x6000,readonly
+ota_state,data,nvs,0x17000,0xe000,
+ota_0,app,ota_0,0x30000,0x1e0000,
+ota_1,app,ota_1,0x210000,0x1e0000,

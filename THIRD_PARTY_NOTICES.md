@@ -13,3 +13,7 @@
 - [OTA 主机测试](https://github.com/cubeeAi/deskpetv1/tree/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c/tests/ota)及运行脚本改用合成身份、SDK 适配器和新的故障场景。测试依赖 IDF 自带 mbedTLS 以及 IDF 的 Python 环境，验证时使用 [cryptography 44.0.3](https://github.com/pyca/cryptography/tree/44.0.3)（Apache-2.0 或 BSD-3-Clause）。外部库未复制到仓库。
 
 - 双页面离线回归使用开发机的 [Playwright 1.62.1](https://github.com/microsoft/playwright/tree/v1.62.1)（Apache-2.0）和 Chromium。测试工具和浏览器不参与固件构建，未随 SDK 分发。
+
+## v0.4.0 接入组件
+
+出厂字段和 MQTT 适配按 [deskpetv1](https://github.com/cubeeAi/deskpetv1/blob/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c/main/services/app_services.cpp)、[小夜灯](https://github.com/cubeeAi/esp32-light-red/blob/496bcbb6675b21362eb0c90281c1086516981b88/main/night_light_device.c) 与[赛博鱼缸](https://github.com/cubeeAi/cubee-aquarium/blob/828a136cc1c4a9374fcee328119c5a925ecb4b47/esp-idf/main/reef_mqtt.cpp)的接入方式重新实现。未复制产品凭据、历史端点、分区镜像或第三方库。模板和会话使用已有 ESP-IDF 5.5.3 依赖。
