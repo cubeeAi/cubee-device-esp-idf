@@ -29,3 +29,8 @@ for suite in recovery protocol; do
     "${cxx[@]}" "tests/$suite.cpp" "${objects[@]}" -o "$out/$suite"
     timeout 30 "$out/$suite"
 done
+# 单独验证无需网络或 Flash 的诊断、表单及精确字节边界。
+portal=components/cubee_provisioning/src
+cc -std=c11 "${flags[@]}" -Icomponents/cubee_net_diag/include -I"$portal" \
+    "$portal/form.c" tests/optional.c -o "$out/optional"
+"$out/optional"

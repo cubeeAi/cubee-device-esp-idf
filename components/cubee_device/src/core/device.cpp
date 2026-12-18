@@ -249,7 +249,8 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
     {
         Guard lock(d->mutex);
         if (!d->live(session)) return CUBEE_STALE;
-        if (command) duplicate = find(*d, id);
+        // 专项命令自行核对任务身份，不能误重放普通命令的同名回执。
+        if (command && !(route && route->fn.handoff)) duplicate = find(*d, id);
         if (duplicate) {
             // 预留时的 ACCEPTED 还没有进入 outbox，不能向并发请求谎报接单。
             if (duplicate->publishing) return CUBEE_AGAIN;

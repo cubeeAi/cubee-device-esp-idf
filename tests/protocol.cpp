@@ -188,6 +188,12 @@ void invalid()
     assert(f.input(wire("special", ",\"n\":9223372036854775807", "persist")) == CUBEE_OK);
     assert(f.input(wire("resp", ",\"n\":9223372036854775807"), resp) == CUBEE_OK);
     assert(f.handoffs == 2 && !f.actions && f.sent.size() == 4);
+    // 普通缓存和专项任务分别拥有回执，相同 reqId 不能跨路由重放。
+    Fixture isolated;
+    assert(isolated.input(wire("shared")) == CUBEE_OK);
+    assert(isolated.input(wire("shared", ",\"n\":9223372036854775807", "persist")) == CUBEE_OK);
+    assert(isolated.handoffs == 1 && isolated.sent.size() == 1);
+    assert(cubee_device_poll(isolated.d) == CUBEE_OK);
     assert(f.input(m + std::string(8192 - m.size(), ' ')) == CUBEE_OK);
     assert(cubee_device_poll(f.d) == CUBEE_OK);
 }

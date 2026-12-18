@@ -1,0 +1,19 @@
+#ifndef OTA_MBEDTLS_CONFIG_H
+#define OTA_MBEDTLS_CONFIG_H
+// 主机测试使用 ESP-IDF 自带 mbedTLS 的软件实现，验证与固件相同的 P-256 DER 签名链路。
+#define MBEDTLS_ASN1_PARSE_C
+#define MBEDTLS_ASN1_WRITE_C
+#define MBEDTLS_BASE64_C
+#define MBEDTLS_BIGNUM_C
+#define MBEDTLS_ECP_C
+#define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+#define MBEDTLS_ECDSA_C
+#define MBEDTLS_MD_C
+#define MBEDTLS_PEM_PARSE_C
+#define MBEDTLS_PK_C
+#define MBEDTLS_PK_PARSE_C
+#define MBEDTLS_PK_WRITE_C
+#define MBEDTLS_SHA256_C
+#define MBEDTLS_OID_C
+#define MBEDTLS_PLATFORM_C
+#endif

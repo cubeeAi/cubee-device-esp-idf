@@ -1,0 +1,10 @@
+# OTA 自带版本报告依赖，其他组件可单独移除。
+dependencies:
+  cubee_device:
+    path: "../../../components/cubee_device"
+  cubee_ota:
+    path: "../../../components/cubee_ota"
+  cubee_net_diag:
+    path: "../../../components/cubee_net_diag"
+  cubee_provisioning:
+    path: "../../../components/cubee_provisioning"

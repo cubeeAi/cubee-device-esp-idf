@@ -1,8 +1,18 @@
 # Cubee ESP32 设备接入 SDK
 
-`cubee_device` **v0.1.0** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
+`cubee_device` **v0.2.0** 是面向 ESP-IDF 5.5.3 的设备协议组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
 
-这一版供已有 MQTT 客户端的产品接入。SDK 处理重连决策、双订阅状态、组包、命令校验分派、有限去重及两阶段回执。产品继续管理 Wi-Fi、出厂身份、TLS、MQTT 客户端、物模型、属性发送、配置请求与 OTA。示例通过本地事件演示交接，不建立网络连接，不操作硬件。
+这一版供已有 MQTT 客户端的产品接入。SDK 处理重连决策、双订阅状态、组包、命令校验分派、有限去重及两阶段回执。产品继续管理 Wi-Fi、出厂身份、TLS、MQTT 客户端、物模型、属性发送与配置请求。示例通过本地事件演示交接，不建立网络连接，不操作硬件。
+
+**[可选组件接入指南](docs/optional.md)** 介绍版本上报、OTA、网络诊断与 Wi-Fi 配网。产品按需引用独立子目录。仅 OTA 依赖版本组件，其余均可单独使用。已有产品接入前需单独核对分区、身份、启动回滚与配网互斥。
+
+| 需要的能力 | 组件 | 入口 |
+| --- | --- | --- |
+| 普通控制和恢复 | `cubee_device` | [核心示例](examples/command/main/main.c) |
+| 版本与镜像事实 | `cubee_version` | [版本 API](components/cubee_version/include/cubee_version.h) |
+| 签名升级、进度与回滚 | `cubee_ota` | [专项路由与互斥](examples/optional/main/main.c) |
+| 掉线原因与恢复事件 | `cubee_net_diag` | [网络诊断 API](components/cubee_net_diag/include/cubee_net_diag.h) |
+| 热点配网、试连和保存 | `cubee_provisioning` | [配网 API](components/cubee_provisioning/include/cubee_provisioning.h) · [离线页面](components/cubee_provisioning/cubee_setup.html) |
 
 ## 1. 添加依赖
 
@@ -13,7 +23,7 @@ dependencies:
   cubee_device:
     git: https://github.com/cubeeAi/cubee-device-esp-idf.git
     path: components/cubee_device
-    version: "v0.1.0"
+    version: "v0.2.0"
 ```
 
 执行 `idf.py reconfigure`，核对组件解析版本和来源，并按消费项目规则保存求解器生成的 `dependencies.lock`。[Git 依赖语法](https://docs.espressif.com/projects/idf-component-manager/en/latest/reference/manifest_file.html#git-dependencies)支持固定 tag。仓库内的[纯 C 示例](examples/command/main/main.c)通过相对路径加载同一组件，适用于尚未发布的本地开发。
@@ -44,9 +54,9 @@ dependencies:
 2. 执行函数返回 `CUBEE_DONE` 或失败码。异步业务返回 `CUBEE_DEFERRED`，保存本实例的 handle 并在动作结算后调用一次 `cubee_device_complete`。回调里的指针都不能留给异步任务；产品需给异步操作设置超时和安全取消路径。
 3. 完成时冻结终态，优先提交 `DONE` 或失败回执。终态交接失败返回 `CUBEE_SEND_FAILED`，结果仍保留。发送额度恢复后再次 `poll`，不得重做动作或再次 complete。`after_done` 只在成功终态首次入队后通知一次，产品据实际变化发送增量。
 4. 普通断线保留缓存，ESP-MQTT 负责已有 outbox 的重传。只有原客户端发件箱已确定销毁时才调用 `cubee_device_outbox_lost`，同时清理旧票据映射。恢复后 `poll` 按原业务身份、时间与序号先补未确认的接单，再补终态。传输确认不能代替执行结果。
-5. 普通命令去重键为本机 `reqId`。预留或发送中的重投返回 `CUBEE_AGAIN`，不抢先宣告接单。已有结果的重投保持同一回执。收到 `CUBEE_FULL` 或传输失败不能忙等，留待容量恢复。记录淘汰或重启后不保证去重。
+5. 专项接管路由先按 type 分流，避免同名回执跨路由重放。普通命令去重键为本机 `reqId`。预留或发送中的重投返回 `CUBEE_AGAIN`，不抢先宣告接单。已有结果的重投保持同一回执。收到 `CUBEE_FULL` 或传输失败不能忙等，留待容量恢复。记录淘汰或重启后不保证去重。
 
-| 限制 | v0.1.0 行为 |
+| 限制 | v0.2.0 行为 |
 | --- | --- |
 | 命令路由 | 最多 16 个，type 最多 64 字节，重复注册失败 |
 | 接收 | 单条 8192 字节，Topic 最多 256 字节，只接受本机两条精确路径；断线和坏片重置半包 |
@@ -78,7 +88,10 @@ CONFIG_MQTT_POLL_READ_TIMEOUT_MS=50
 ```bash
 tests/run.sh
 tests/run.sh --sanitize
+python tests/run_ota_tests.py --idf-path "$IDF_PATH" --optimize-size
+CUBEE_SANITIZE=1 python tests/run_ota_tests.py --idf-path "$IDF_PATH"
 
+# 也可切换到 examples/optional，按相同期望构建带四项可选能力的示例。
 cd examples/command
 for chip in esp32c3 esp32 esp32s3; do
     idf.py -B "build-$chip" -DIDF_TARGET="$chip" -DSDKCONFIG="build-$chip/sdkconfig" build
@@ -86,5 +99,7 @@ done
 ```
 
 主机回归覆盖 C 链接、完整分片与拒绝边界、并发重投、异步句柄、发件箱失败与丢失、缓存淘汰、旧会话隔离及恢复预算。芯片示例的编译和模拟回执不代表真实 MQTT 联调、产品镜像内存验收或实机时延测试通过。
+
+OTA 回归使用 IDF Python 环境的 cryptography 生成一次性离线夹具，链接真实 mbedTLS 与 cJSON。模拟 HTTP、NVS、FreeRTOS、分区和启动选择。只写入 build 目录。签名私钥仅在测试进程内生成，产品公钥由产品配置传入。可选组件示例只验证链接、参数和路由接入方式，不自动开放热点、写入凭据或触发升级。
 
 代码来源和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

@@ -5,3 +5,9 @@
 - [deskpetv1 · 4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c](https://github.com/cubeeAi/deskpetv1/tree/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c) 使用 Apache-2.0。`network_recovery.h/.cpp` 和 `tests/recovery.cpp` 基于其恢复模块和单元测试，调整了命名空间、依赖和首次失败退避，测试仅保留恢复相关场景。
 - `device.cpp`、`protocol.cpp` 参考同一版本的 `main/services/mqtt_protocol.cpp` 和 `main/services/ota/deskbuddy_ota_protocol.c`，重写了组包所有权、数值预检、命令路由、回执确认与恢复。未引入 OTA 信任材料、业务配置或设备身份。
 - 构建使用 [Espressif ESP-IDF v5.5.3](https://github.com/espressif/esp-idf/tree/v5.5.3)。框架和子组件保留各自许可，未随本仓库复制。主机测试链接其中的 [cJSON](https://github.com/DaveGamble/cJSON/tree/c859b25da02955fef659d658b8f324b5cde87be3)（MIT），低延迟配置针对其 [ESP-MQTT](https://github.com/espressif/esp-mqtt/tree/6af4446a48ea7fa54948edc4e62277ed70abb6e1)。
+
+## 可选组件
+
+- 同一 Apache-2.0 版本的 [deskpetv1 服务](https://github.com/cubeeAi/deskpetv1/tree/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c/main/services)提供了 OTA 协议、验签、状态机、版本事实和网络诊断的基础。SDK 改为产品注入配置、单任务接单与安装、带会话票据的发布确认和独立版本组件。未包含产品信任公钥、设备凭据或升级包。
+- [桌宠配网页面](https://github.com/cubeeAi/deskpetv1/blob/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c/main/assets/wifi_setup.html)改为通用文案与异步试连反馈。服务端参考桌宠热点访问限制与 STA 清理方式，采用产品传入的持久化接口。
+- [OTA 主机测试](https://github.com/cubeeAi/deskpetv1/tree/4d4ee5ee0cd9b3bfb8cee87566c201483932dc8c/tests/ota)及运行脚本改用合成身份、SDK 适配器和新的故障场景。测试依赖 IDF 自带 mbedTLS 以及 IDF 的 Python 环境，验证时使用 [cryptography 44.0.3](https://github.com/pyca/cryptography/tree/44.0.3)（Apache-2.0 或 BSD-3-Clause）。外部库未复制到仓库。

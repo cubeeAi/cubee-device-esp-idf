@@ -1,0 +1,70 @@
+# 选配组件接入
+
+目标为 ESP-IDF 5.5.3 的 ESP32、ESP32-C3 和 ESP32-S3。按产品能力从下表选择。每一行在产品的 `main/idf_component.yml` 里对应一个 Git 子目录，所有条目使用同一 tag。只使用其中一项也可以独立构建。
+
+| 组件 | 何时引入 | 依赖的其他 Cubee 组件 |
+| --- | --- | --- |
+| [cubee_device](../components/cubee_device/include/cubee_device.h) | 普通命令与专有路由 | 无 |
+| [cubee_version](../components/cubee_version/include/cubee_version.h) | 独立上报运行固件和启动信息 | 无 |
+| [cubee_ota](../components/cubee_ota/include/cubee_ota.h) | 带验签和启动回滚的主固件升级 | cubee_version |
+| [cubee_net_diag](../components/cubee_net_diag/include/cubee_net_diag.h) | 产品已定义 networkRecovered 事件 | 无，纯头文件 |
+| [cubee_provisioning](../components/cubee_provisioning/include/cubee_provisioning.h) | 本地热点配网 | 无 |
+
+例如已有自己的 MQTT 客户端，只想增加 OTA 和配网时使用以下清单。`cubee_ota` 通过同仓库相对路径解析版本依赖。用组件管理器 2.5.2 校验锁文件中的同一提交。只有版本上报需求时，把第一项的名称与路径末段换成 `cubee_version`，删除第二项即可。
+
+```yaml
+dependencies:
+  cubee_ota:
+    git: https://github.com/cubeeAi/cubee-device-esp-idf.git
+    path: components/cubee_ota
+    version: "v0.2.0"
+  cubee_provisioning:
+    git: https://github.com/cubeeAi/cubee-device-esp-idf.git
+    path: components/cubee_provisioning
+    version: "v0.2.0"
+```
+
+保留产品原来的分区、凭据与控制策略。固件接入和回退应一起变更 manifest、锁文件、构建配置与适配代码。避免把整个 SDK 的 `components` 加到自动发现路径，否则全量构建可能会触发未选功能的要求。
+
+## 独立版本报告
+
+启动任务调用一次 `cubee_version_init`，传入真实硬件型号、芯片型号及是否需要完整包摘要。将快照保留到重启，获得可信 UTC 后调用 `cubee_version_report`，返回值交给现有客户端按 QoS 1、非 retained 向 `telemetry` 发送。入队时复制，之后用 `cJSON_free` 释放。失败后保留快照，重新查询实际时间。也可以用 `cubee_version_append` 添加到已有 JSON 对象。
+
+```c
+// 使用产品的实际型号和时钟。此处假设调用方已在启动时初始化 snapshot。
+char *body = cubee_version_report(&snapshot, utc_seconds);
+if (body) {
+    bool queued = enqueue_telemetry_qos1(body);
+    cJSON_free(body);
+    if (!queued) schedule_version_retry();
+}
+```
+
+未要求摘要时跳过 Flash 扫描。要求摘要时校验实际镜像长度，按 4 KiB 读取完整运行包，失败会使初始化失败。当前支持标准 IDF 主应用 `MAIN/FIRMWARE`。启用 OTA 时使用 `cubee_ota_version()` 取得同一份快照，避免生成第二个 `bootId`。独立关键版本报告由 OTA 维护。普通遥测需要附带版本时先检查 `cubee_ota_version_report_ready()`。
+
+## OTA 适配
+
+1. **核实硬件。** 需要两个可用应用槽、`otadata` 和独立 NVS 分区 `ota_state`。开启 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 与 `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`。确认在役 bootloader 支持回滚和 TLS 信任链有效。[示例分区](../examples/optional/partitions.csv)只用于新建的 4 MiB 构建。桌宠的槽为 `0x1F0000`，小夜灯为 `0x1E0000`，两者状态分区均为 `0xE000`。鱼缸现有布局缺少该状态分区，先选版本组件即可。
+2. **配置。** 硬件和身份就绪后、开放控制前调用 `cubee_ota_init`。传入产品预置的 P-256 SPKI 公钥 PEM、产品及设备标识、硬件型号、芯片与单槽上限。SDK 还核对实际非活动分区大小。密钥和产品配置不随 SDK 分发。此组件为本次启动的常驻单例，保留指针及回调上下文至重启。初始化失败禁止注册升级路由，不自动擦除异常存储。
+3. **会话。** `session` 返回已就绪的唯一连接代次，离线返回 0。每次重建或重连更换代次。`utc_ms` 返回可信 Unix 毫秒，尚未校时返回 0。`publish` 必须核对代次，将 ACK、事件、版本分别映射到当前设备的 `cmd/ack`、`event`、`telemetry` Topic，只入队，不等网络。将非零票据与实际客户端、代次、MQTT packet ID 一起登记，按发送方区分普通核心与 OTA 票据。收到对应 `MQTT_EVENT_PUBLISHED` 后调用 `cubee_ota_puback(session, ticket)`，断线后清理失效映射。
+4. **下行。** 按[示例](../examples/optional/main/main.c)为 `ota.switch` 注册唯一 `handoff`。`cubee_ota_submit` 只复制最多 8192 字节并尝试入两格队列。失败时调用方快速拒绝。旧记录的 `reqId` 上限为 127 字节，超长明确拒绝。临时扩展不进入任务记录。不要打印完整下行、下载链接和凭据。
+5. **互斥。** `acquire` 必须原子检查产品配网、重启和普通动作并占用升级窗口，失败时保持产品原状态。可安全结束的安装失败走 `release`，成功激活后重启。持久化故障保持保护状态。重启恢复阶段普通控制也需检查 `cubee_ota_busy()`。`self_test` 在待确认镜像上执行本地硬件自检，返回失败则请求回滚。初始化不能依赖网络通畅。
+6. **协议。** 仅支持 MANUAL、单模块主固件、允许启动回滚的已签名升降级。先按 [AiBot OTA 合同](https://github.com/cubeeAi/AiBot/blob/85beefc867620729fae00503f97f2bbee32ac22f/doc/接入/OTA/OTA固件对接指南.md)校验并持久化，再发 `ACCEPTED`。收到匹配的 PUBACK 后才允许下载到非活动槽。HTTPS 不跟随重定向，核对完整包摘要、版本、长度及实际分区。重投按 `deviceTaskId + attempt` 与冻结计划核对，保留最近一次执行记录。重复进度重用原 `reportId`、序号和内容。先发送 `otaProgress` 终态，再报告实际版本，由平台判断业务结果。
+7. **资源与迁移。** 单个 OTA 工作任务栈配置为 12288 字节，持久化发件箱最多 4 条，每条 2048 字节，另有命令、签名、TLS 和下载缓冲。保留原 `ota_state/ota/execution` 格式 1 与原始签名合同，记录含临时下载 URL，应按产品策略保护 NVS。旧记录按结构体大小校验，不支持任意跨架构搬迁。迁移前在目标板验证旧记录读写、断电恢复、升级回退和可用内部堆。
+
+桌宠继续使用[低延迟配置](../profiles/deskpet.defaults)。普通命令接单不等待 OTA 任务、UI 或 PUBACK。保留普通终态先于增量，发送方为回执留出容量。对比接入前后的首次控制、连续控制、刚发遥测、OTA 预检及重连后控制的分段 P50 / P95 与超时。50 ms 是读等待参数，不能用它代替端到端测量。
+
+## 网络诊断
+
+将 `cubee_net_diag_t` 清零，在产品网络锁内更新。首次订阅全部就绪调用 `cubee_net_diag_ready`。错误线索传 `cubee_net_diag_error`，失联时调用 `cubee_net_diag_lost`，恢复订阅后再次调用 `ready`。使用单调毫秒计算离线时长。最早的失效信号决定原因，最多保留两条，满时 `ready` 返回 false，已有记录继续保留。
+
+在产品任务中用 `cubee_net_diag_peek` 取得副本，首次取出时冻结可信 UTC 毫秒。在锁外使用固定的本次启动随机数调用 `cubee_net_diag_json`，把 `networkRecovered` 按 QoS 1 入队。成功后在锁内调用 `cubee_net_diag_sent` 确认相同序号。失败不移除，间隔至少两秒再试。该模块不持有 MQTT 客户端，也不创建任务。
+
+## Wi-Fi 配网
+
+沿用桌宠的手机列表、信号强度、密码显隐和手动输入，加入鱼缸的异步状态查询。单页资源离线嵌入，扫描列表最多 24 条，同名同安全级别去重，试连失败可修改后重试。
+
+1. 产品显式开放有限时长的配网窗口，暂停自动重连、普通联网和 OTA。启动默认 AP 与 STA 网卡，使用 `WIFI_STORAGE_RAM` 和 APSTA 模式、受密码保护的设备热点。允许已有 WPA/WPA2 混合模式，推荐 WPA2 或 WPA3。热点密码由产品提供，SDK 不写入固定密码。
+2. 调用 `cubee_provisioning_start`，传入原子保存回调 `save`。服务独占 80 端口，仅允许访问热点本机地址。手机连接设备热点后在浏览器打开热点的 IPv4 地址，页面通过 `GET /scan`、`POST /save` 和 `GET /wifi/status` 交互。扫描与保存需同源意图头，凭据只放 POST 正文。本地服务使用 HTTP，安全依赖受保护的热点与有限开放窗口。
+3. 默认在独立任务中限时试连，切换 STA 前后保留热点。必须得到本轮 IP 并核对关联结果，才调用 `save`。该回调只持久化产品自己的凭据格式，失败要保留旧值。若产品已有网络状态机，传入限时 `trial` 回调替代内置试连，确保返回前清理旧事件。回调不能保留密码指针、直接停服或重启。
+4. 产品任务读取 `cubee_provisioning_state`，保存成功后给页面留出查询时间，再调用 `cubee_provisioning_stop`。试连工作未结束时稍后重试。服务停止后产品关闭热点、重建连接或安排重启。桌宠重建 Wi-Fi 后重新应用低延迟 STA 策略。
