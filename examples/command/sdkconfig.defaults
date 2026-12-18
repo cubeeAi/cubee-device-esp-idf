@@ -1,0 +1,2 @@
+# 示例在主任务中注入 MQTT 事件并验证交接顺序。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

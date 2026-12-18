@@ -1,0 +1,4 @@
+# 仓库内演示引用本地组件。独立产品按 README 使用固定 Git tag。
+dependencies:
+  cubee_device:
+    path: "../../../components/cubee_device"

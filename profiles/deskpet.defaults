@@ -1,0 +1,5 @@
+# 常供电桌宠的回执与遥测共用 ESP-MQTT outbox。
+# 限制发送循环的单轮读等待，不更改其他产品的无线省电模式。
+CONFIG_CUBEE_DEVICE_LOW_LATENCY=y
+CONFIG_MQTT_USE_CUSTOM_CONFIG=y
+CONFIG_MQTT_POLL_READ_TIMEOUT_MS=50

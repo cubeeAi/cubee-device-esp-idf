@@ -1,0 +1,7 @@
+# 主机与不同板型各用独立构建目录，示例配置由默认文件生成。
+build/
+build-*/
+examples/*/sdkconfig
+examples/*/sdkconfig.old
+examples/*/managed_components/
+examples/*/dependencies.lock

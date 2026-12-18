@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# 在主机上链接消费工程使用的 IDF cJSON，避免另引入解析器或模拟协议核心。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${IDF_PATH:?请先激活 ESP-IDF 5.5.3}"
+json="$IDF_PATH/components/json/cJSON"
+sdk=components/cubee_device
+out=build/host
+mkdir -p "$out"
+flags=(-Wall -Wextra -Werror -g -O1 -I"$sdk/include" -I"$sdk/src/core" -I"$json")
+if [[ ${1:-} == --sanitize ]]; then
+    # 关闭 PIE 避免部分 Linux 主机的地址布局与 ASan 冲突。
+    flags+=(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie)
+fi
+cxx=(g++ -std=c++17 -fno-exceptions -pthread "${flags[@]}")
+# 公共入口按 C11 独立编译，只有链接步骤使用 C++ 驱动。
+cc -std=c11 "${flags[@]}" -c "$json/cJSON.c" -o "$out/json.o"
+cc -std=c11 "${flags[@]}" -c examples/command/main/main.c -o "$out/main.o"
+objects=("$out/json.o")
+for source in "$sdk"/src/core/*.cpp; do
+    obj="$out/$(basename "$source" .cpp).o"
+    "${cxx[@]}" -c "$source" -o "$obj"
+    objects+=("$obj")
+done
+"${cxx[@]}" "$out/main.o" "${objects[@]}" -o "$out/c_example"
+"$out/c_example"
+# 复用原始恢复状态机用例，另跑跨线程回执和失败恢复场景。
+for suite in recovery protocol; do
+    "${cxx[@]}" "tests/$suite.cpp" "${objects[@]}" -o "$out/$suite"
+    timeout 30 "$out/$suite"
+done
