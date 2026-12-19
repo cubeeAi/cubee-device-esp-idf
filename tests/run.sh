@@ -17,6 +17,11 @@ cxx=(g++ -std=c++17 -fno-exceptions -pthread "${flags[@]}")
 cc -std=c11 "${flags[@]}" -c "$json/cJSON.c" -o "$out/json.o"
 cc -std=c11 "${flags[@]}" -c examples/command/main/main.c -o "$out/main.o"
 objects=("$out/json.o")
+# 模拟擦除与断电，实际执行配置、归档、回读、覆盖和重试逻辑。
+cc -std=c11 -D_POSIX_C_SOURCE=200809L "${flags[@]}" -Icomponents/cubee_log/include -Itests/log_stubs tests/log_stubs/flash.c \
+    components/cubee_log/src/cubee_log.c components/cubee_log/src/cubee_log_store.c \
+    tests/diagnostic_log.c "$out/json.o" -o "$out/diagnostic_log"
+"$out/diagnostic_log"
 for source in "$sdk"/src/core/*.cpp; do
     obj="$out/$(basename "$source" .cpp).o"
     "${cxx[@]}" -c "$source" -o "$obj"

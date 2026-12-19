@@ -97,7 +97,7 @@ void published(cubee_session_t &s, uint64_t gen, int mid)
 // 先校验代次和容量再借用客户端。关闭流程等最后一位借用者退出再回收。
 // MQTT 回调内的 ACCEPTED 直接入队，绝不等待工作任务或 PUBACK。
 cubee_status_t enqueue(cubee_session_t &s, uint64_t gen, const char *topic, const char *json,
-                       size_t length, int qos, uint64_t ticket, bool core)
+                       size_t length, int qos, uint64_t ticket, bool core, bool diagnostic = false)
 {
     esp_mqtt_client_handle_t client;
     Binding *slot = nullptr;
@@ -123,7 +123,10 @@ cubee_status_t enqueue(cubee_session_t &s, uint64_t gen, const char *topic, cons
     // 限制普通上行占用，为回执留出空间。ESP-MQTT 在自己的锁内负责复制数据。
     int mid = -2;
     const int occupied = core ? 0 : esp_mqtt_client_get_outbox_size(client);
-    if (core || (occupied >= 0 && occupied <= outbox_limit - 4096 - int(length) - 160))
+    // 离线日志由 SDK 的专用分区保管，不能在 ESP-MQTT 发件箱再留一份跨连接副本。
+    if (diagnostic) {
+        if (occupied == 0) mid = esp_mqtt_client_publish(client, topic, json, int(length), 0, 0);
+    } else if (core || (occupied >= 0 && occupied <= outbox_limit - 4096 - int(length) - 160))
         mid = esp_mqtt_client_enqueue(client, topic, json, int(length), qos, 0, true);
     const bool accepted = qos == 1 ? mid > 0 : mid == 0;
     bool stale;
@@ -353,15 +356,16 @@ uint64_t cubee_session_ready(cubee_session_t *s)
 cubee_status_t cubee_session_send(cubee_session_t *s, uint64_t gen, cubee_channel_t channel,
                                  const char *json, size_t length, int qos, uint64_t ticket)
 {
-    static const char *const paths[] = {"req", "telemetry", "event", "cmd/ack"};
+    static const char *const paths[] = {"req", "telemetry", "event", "cmd/ack", "log"};
     if (!s || !json || !length || length > CUBEE_MESSAGE_BYTES || std::memchr(json, 0, length) ||
         unsigned(channel) >= sizeof(paths) / sizeof(*paths) || (qos != 0 && qos != 1) ||
-        (qos == 0 && channel != CUBEE_CHANNEL_TELEMETRY) ||
+        (channel == CUBEE_CHANNEL_LOG ? (qos != 0 || length > 2048) :
+         (qos == 0 && channel != CUBEE_CHANNEL_TELEMETRY)) ||
         (ticket && (!qos || !s->config.published))) return CUBEE_INVALID;
     if (!gen || gen != cubee_session_ready(s)) return CUBEE_STALE;
     char topic[160];
     std::snprintf(topic, sizeof topic, "cubee/%s/%s", s->config.device_id, paths[channel]);
-    return enqueue(*s, gen, topic, json, length, qos, ticket, false);
+    return enqueue(*s, gen, topic, json, length, qos, ticket, false, channel == CUBEE_CHANNEL_LOG);
 }
 
 // 销毁期间先停止输入。仍有异步任务或未确认回执时保留核心和当前回调上下文。

@@ -1,6 +1,6 @@
 # Cubee ESP32 设备接入 SDK
 
-**v0.4.0** 面向 ESP-IDF 5.5.3，按需引入 7 个组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
+当前源码面向 ESP-IDF 5.5.3，按需引入 8 个组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
 
 **新产品**可使用[工程生成器和接入指南](docs/product.md)。下例创建独立的 4 MiB 新板工程，包含只读身份、MQTT 会话和普通命令。常供电设备使用 `--deskpet`，电池设备可省略。构建前按产品核对分区和出厂配置。
 
@@ -22,6 +22,7 @@ idf.py build
 | 普通控制和恢复 | `cubee_device` | [核心示例](examples/command/main/main.c) |
 | 版本与镜像事实 | `cubee_version` | [版本 API](components/cubee_version/include/cubee_version.h) |
 | 签名升级、进度与回滚 | `cubee_ota` | [专项路由与互斥](examples/optional/main/main.c) |
+| 实时诊断日志（源码新增） | `cubee_log` | [采集与组包 API](components/cubee_log/include/cubee_log.h) · [接入说明](docs/optional.md#实时诊断日志) |
 | 掉线原因与恢复事件 | `cubee_net_diag` | [网络诊断 API](components/cubee_net_diag/include/cubee_net_diag.h) |
 | 热点配网、试连和保存 | `cubee_provisioning` | [配网 API](components/cubee_provisioning/include/cubee_provisioning.h) · [离线页面](components/cubee_provisioning/cubee_setup.html) |
 

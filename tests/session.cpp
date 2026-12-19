@@ -66,6 +66,13 @@ static void event(int type, int mid = 0, const char *data = nullptr, int len = 0
     c->event(c->arg, nullptr, type, &e);
 }
 
+// 日志必须走无发件箱的直接发送，其他可靠消息仍由原路径处理。
+int esp_mqtt_client_publish(test_client *c, const char *topic, const char *, int len, int qos, int retain)
+{
+    assert(c == active && !strcmp(topic, "cubee/unit/log") && len == 2 && !qos && !retain && !occupied);
+    return 0;
+}
+
 // 允许同步注入极快的 PUBACK，验证 SDK 不会在持锁期间调用底层并漏掉票据。
 int esp_mqtt_client_enqueue(test_client *c, const char *topic, const char *body, int length,
                             int qos, int retain, bool store)
@@ -195,7 +202,10 @@ int main()
     assert(confirmed == 1 && last_generation == gen && messages.back() == "cubee/unit/req:{}");
     assert(cubee_session_send(session, gen, CUBEE_CHANNEL_EVENT, "{}", 2, 0, 0) == CUBEE_INVALID);
     assert(cubee_session_send(session, gen, CUBEE_CHANNEL_TELEMETRY, "{}", 2, 0, 0) == CUBEE_OK);
+    assert(cubee_session_send(session, gen, CUBEE_CHANNEL_LOG, "{}", 2, 1, 0) == CUBEE_INVALID);
+    assert(cubee_session_send(session, gen, CUBEE_CHANNEL_LOG, "{}", 2, 0, 0) == CUBEE_OK);
     occupied = 13000;
+    assert(cubee_session_send(session, gen, CUBEE_CHANNEL_LOG, "{}", 2, 0, 0) == CUBEE_FULL);
     assert(cubee_session_send(session, gen, CUBEE_CHANNEL_EVENT, "{}", 2, 1, 2) == CUBEE_FULL);
     full = true;
     command("two");

@@ -4,6 +4,7 @@
 
 | 组件 | 何时引入 | 依赖的其他 Cubee 组件 |
 | --- | --- | --- |
+| [cubee_log](../components/cubee_log/include/cubee_log.h) | [实时诊断日志](#实时诊断日志) | 无，使用 IDF json、esp_partition、esp_hw_support |
 | [cubee_identity](../components/cubee_identity/include/cubee_identity.h) | 从只读出厂分区验证身份和端点 | 无 |
 | [cubee_session](../components/cubee_session/include/cubee_session.h) | 由 SDK 管理 TLS、双订阅、收发和重连 | cubee_device |
 | [cubee_device](../components/cubee_device/include/cubee_device.h) | 普通命令与专有路由 | 无 |
@@ -99,3 +100,14 @@ if (body) {
 - 保留 `X-Cubee-Provision: 1`。每次明确提交时生成 16 个随机字节，以 32 个小写十六进制字符作为 `X-Cubee-Trial` 发给 `POST /save`。缺失或非法编号返回 HTTP 400。编号只用于识别结果，不替代受保护的热点或鉴权。
 - 本次 `GET /wifi/status` 查询应使用相同的 `X-Cubee-Trial`。页面只将编号放入 `sessionStorage` 以支持刷新，不保存密码。POST 响应丢失时查询原编号，不自动重发凭据。用户主动重试时换新编号。
 - 只有本次对应的 `saved` 表示保存成功。设备正在处理其他页面或已经由其他页面完成时，查询分别返回 `other_busy` 或 `other_saved`。收到 HTTP 409 表示本次未受理，不能把其他手机的结果显示为本次成功。
+
+## 实时诊断日志
+
+当前源码提供[内存队列](../components/cubee_log/include/cubee_log.h)和[离线存储](../components/cubee_log/include/cubee_log_store.h)，每台设备各使用一个实例。组件不安装串口钩子、不创建任务、不自动修改分区表。
+
+1. **准备分区。** 在产品分区表单独划出 `diag_log,data,0x40`。传给 `cubee_log_store_open` 的字节预算不得挤占应用、身份或 OTA 状态。有效容量取预算和实际大小的较小值，向下取整至擦除块。至少 4 块，其中两块轮换保存元数据、一块用于安全轮换，剩余块存行。小夜灯配置 64 KiB，按 4 KiB 块计有 13 块可同时保留数据，实际条数取决于行长、块头与重启次数。
+2. **恢复和控制。** 取得设备身份后、联网前打开存储并调用 `cubee_log_restore`，每次启动先生成一次与版本遥测共用的 `bootId`。开关默认关闭。完成命令鉴权、分包、去重后调用 `cubee_log_parse`，只允许 `enabled` 和 `categories`。接单后在任务内调用 `cubee_log_apply`，传原 `reqId`。成功切换才重新 `restore`，重复请求不重置队列。持久化失败必须回失败。开关执行后及重连时用 `cubee_log_report` 添加顶层遥测。不依赖 UTC 校时或计时关闭。
+3. **采集。** 即使网络断开也将安全模板传给 `cubee_log_write`。同时传入启动后毫秒数和可信 Unix 秒。未校时时后者填 0，补发时只标注原启动后毫秒数。禁用原始用户数据、凭据、网络报文和音视频。RAM 最多 14 条，满时优先保留高等级记录。断开及离线写入后调用 `cubee_log_offline`，在后台任务逐行归档。调用 `cubee_log_pin_offline` 固定队首后，在内存锁外将队首、当前启动标识和累计丢弃数交给 `cubee_log_archive`，非负返回值累加到 `dropped`。用 `cubee_log_finish` 只消费提交成功的行。
+4. **实时发送。** 连接就绪且控制、告警、OTA 空闲后，使用 `cubee_log_peek` 和 2049 字节输出缓冲。发送后按结果调用 `cubee_log_finish`。单包最多 2048 字节、8 行，每行最多 512 字节。没有更多数据时等待 500 毫秒组包。发送到 `cubee/{deviceId}/log`，QoS 0、非保留。采用 SDK 会话时使用 `CUBEE_CHANNEL_LOG`，在低优先级任务执行。
+5. **恢复补发。** 使用 `cubee_log_replay` 读取原启动记录，只在同一连接与会话本地发送成功后调用 `cubee_log_advance`。-1 保留游标退避，-2 调用 `cubee_log_skip_corrupt` 跳过坏块剩余部分并计损。重启可能重发未结算块。补发单独错峰并共享 `next_send_ms` 额度，按包长维持总计 4 KiB/s，单包突发最多 2 KiB。QoS 0 不确认服务端收件。
+6. **同步。** 使用单一存储任务或存储锁串行访问分区，保持 RAM 锁短小。归档期间不得更换配置或移动固定行，网络调用不得持锁。旧发送任务返回后先核验连接、会话代次，禁止推进新队列。关闭或切换身份后旧块立即逻辑失效，物理空间在轮转时回收。

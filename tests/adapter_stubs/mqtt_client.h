@@ -39,3 +39,4 @@ int esp_mqtt_client_destroy(test_client *);
 int esp_mqtt_client_subscribe_single(test_client *, const char *, int);
 int esp_mqtt_client_enqueue(test_client *, const char *, const char *, int, int, int, bool);
 int esp_mqtt_client_get_outbox_size(test_client *);
+int esp_mqtt_client_publish(test_client *, const char *, const char *, int, int, int);

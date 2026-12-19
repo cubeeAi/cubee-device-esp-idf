@@ -72,7 +72,7 @@ if (cubee_device_register_command(device, &route) != CUBEE_OK) {
 1. 创建 `cubee_session_t`，传入长期有效的身份、主机、端口、时钟和唤醒回调。通过 `cubee_session_device` 借用协议核心。一个设备只运行一个客户端。已有客户端保留时直接用 `cubee_device`。
 2. 按真实顺序调用 `cubee_device_wifi`。在网络任务定期调用 `cubee_session_service`，按返回值处理 Wi-Fi 动作。仅获得 IP 且产品提供可信 Unix 毫秒时才建立连接。会话负责 TLS 证书链和主机名校验，使用相同的设备 ID 作为客户端标识与用户名。
 3. 组件管理连接代次、双订阅、分片、普通回执和断线恢复。产品不要再调用 `begin`、`recover` 或自行驱动 MQTT。两个订阅确认齐备前可接单，业务执行等待就绪。唤醒后由单一任务执行 `cubee_device_poll`。不能把轮询推迟到下一次周期遥测。
-4. `cubee_session_ready` 返回非零代次后，用该代次调用 `cubee_session_send`。仅允许本机的 `req`、`telemetry`、`event` 和专项 `cmd/ack`。普通遥测允许 QoS 0，其他使用 QoS 1。传入非零票据时必须提供 `published` 回调。票据在当前代次的主动发布中唯一，可在发送返回前收到确认。
+4. `cubee_session_ready` 返回非零代次后，用该代次调用 `cubee_session_send`。仅允许本机的 `req`、`telemetry`、`event`、专项 `cmd/ack` 和 `log`。普通遥测允许 QoS 0，日志仅允许 QoS 0、零票据及最多 2048 字节，其余使用 QoS 1。日志使用低优先级任务直发，发件箱非空时返回 `CUBEE_FULL`。传入非零票据时必须提供 `published` 回调。票据在当前代次的主动发布中唯一，可在发送返回前收到确认。
 5. 客户端关闭自动重连，保活 60 秒，发件箱 16 KiB。主动上报入队前检查剩余额度，预留约 4 KiB 给普通回执。普通回执 24 格、主动上报 8 格带票据记录。已有主动上报正在入队或额度不足时返回 `CUBEE_FULL`，请保留业务数据并稍后重试。回执入队不等待主动上报回调或 PUBACK，已进入 ESP-MQTT 队列的消息按其原有顺序发送。
 6. 掉线或发件箱过期后，网络任务停掉旧客户端并确认销毁，再恢复普通命令未确认的回执。主动上行由发送方按业务身份补发，必须丢弃旧代次票据。切换产品或停机时先停止外部输入、排空业务，再由网络任务调用 `cubee_session_destroy`。返回 `CUBEE_FULL` 时保留实例继续服务和结算，成功后才能清理身份。
 

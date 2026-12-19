@@ -10,7 +10,8 @@ typedef struct cubee_session cubee_session_t;
 
 // 主动发布只接受本机固定路径。专项接管的 ACK 仍由产品或 OTA 生成。
 typedef enum {
-    CUBEE_CHANNEL_REQUEST, CUBEE_CHANNEL_TELEMETRY, CUBEE_CHANNEL_EVENT, CUBEE_CHANNEL_ACK
+    CUBEE_CHANNEL_REQUEST, CUBEE_CHANNEL_TELEMETRY, CUBEE_CHANNEL_EVENT, CUBEE_CHANNEL_ACK,
+    CUBEE_CHANNEL_LOG
 } cubee_channel_t;
 
 typedef struct {
@@ -40,8 +41,9 @@ cubee_status_t cubee_session_service(cubee_session_t *session, bool inhibit_wifi
 // 仅双订阅就绪时返回非零代次。重连后上次代次不再授权发布。
 uint64_t cubee_session_ready(cubee_session_t *session);
 
-// 非 retained 入队。QoS 0 只能使用零票据，QoS 1 的非零票据在同一会话内须唯一。
-// 断开后主动上报的重试由发送方负责。成功只代表已交给 outbox。
+// LOG 仅在发件箱为空时同步 QoS 0 直发，调用方应放在低优先级任务中，不能在回调执行。
+// 其他通道非 retained 入队。QoS 0 只能使用零票据，QoS 1 的非零票据在同一会话内须唯一。
+// 断开后主动上报的重试由发送方负责。成功仅表示客户端已接受或本地发送完成。
 cubee_status_t cubee_session_send(cubee_session_t *session, uint64_t generation,
                                  cubee_channel_t channel, const char *json,
                                  size_t length, int qos, uint64_t ticket);
