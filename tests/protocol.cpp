@@ -27,6 +27,7 @@ struct Fixture {
     cubee_device_t *d = nullptr;
     uint64_t session = 0, now = 91000, handle = 0;
     unsigned actions = 0, changes = 0, wakes = 0, handoffs = 0;
+    uint64_t expected_intent = 0;
     bool fail = false, confirm = true, async = false;
     std::atomic<bool> pause{false}, entered{false};
     std::vector<std::string> sent;
@@ -51,8 +52,9 @@ struct Fixture {
         return true;
     }
 
-    static cubee_result_t validate(void *, const cubee_message_t *m)
+    static cubee_result_t validate(void *ctx, const cubee_message_t *m)
     {
+        assert(m->intent == static_cast<Fixture *>(ctx)->expected_intent);
         return cJSON_GetObjectItemCaseSensitive(m->payload, "bad") ? CUBEE_BAD_PAYLOAD : CUBEE_DONE;
     }
 
@@ -60,6 +62,7 @@ struct Fixture {
     {
         auto &f = *static_cast<Fixture *>(ctx);
         assert(!std::strcmp(m->type, "set") && std::strlen(m->wire) == m->size);
+        assert(m->intent == f.expected_intent);
         ++f.actions;
         f.handle = handle;
         return f.async ? CUBEE_DEFERRED : CUBEE_DONE;
@@ -366,10 +369,14 @@ void intent_and_cancel()
     assert(legacy.input(a) == CUBEE_OK && cubee_device_poll(legacy.d) == CUBEE_OK);
     assert(legacy.input(b) == CUBEE_REPLAY && legacy.actions == 1);
 
+    static unsigned computed = 0;
     Fixture f(true, [](const cubee_message_t *m) -> uint64_t {
+        assert(!m->intent);
+        ++computed;
         assert(cJSON_GetObjectItemCaseSensitive(m->root, "payload") == m->payload);
         return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m->payload, "enabled"));
     });
+    f.expected_intent = 1;
     f.async = true;
     assert(!cubee_device_pending(f.d));
     assert(f.input(a) == CUBEE_OK && cubee_device_pending(f.d));
@@ -381,7 +388,7 @@ void intent_and_cancel()
     assert(cubee_device_puback(f.d, f.tickets.back()) == CUBEE_OK && !cubee_device_pending(f.d));
     f.confirm = true;
     assert(f.input(a) == CUBEE_REPLAY && f.sent.back().find("CANCELLED") != std::string::npos);
-    assert(!f.changes && f.actions == 1);
+    assert(!f.changes && f.actions == 1 && computed == 3);
 }
 
 int main()

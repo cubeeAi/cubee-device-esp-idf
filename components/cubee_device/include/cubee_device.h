@@ -44,6 +44,8 @@ typedef struct {
     const char *wire;
     size_t size;
     const cJSON *root; // 借用的完整信封，仅在消息回调期间有效。
+    // 普通路由的 validate 和 execute 共享同一语义键。未注册 intent 时为零。
+    uint64_t intent;
 } cubee_message_t;
 
 // 传输回调必须同步复制到当前会话的 QoS 1 outbox，禁止等待 PUBACK。

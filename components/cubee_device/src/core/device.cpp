@@ -261,7 +261,8 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
 
     const Route *route = command ? lookup(*d, m.view.type) : nullptr;
     // 同一 reqId 不能借另一个属性值重放旧的成功结果。
-    const uint64_t intent = route && route->intent ? route->intent(&m.view) : 0;
+    // 每次收包仅计算一次，随已校验消息交给业务线程，避免重复解析属性。
+    if (route && route->intent) m.view.intent = route->intent(&m.view);
     Record *duplicate = nullptr;
     bool conflict = false;
     bool final = false;
@@ -271,7 +272,7 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
         // 专项命令自行核对任务身份，不能误重放普通命令的同名回执。
         if (command && !(route && route->fn.handoff)) duplicate = find(*d, id);
         conflict = duplicate && (duplicate->route->intent || (route && route->intent)) &&
-                   (duplicate->route != route || duplicate->intent != intent);
+                   (duplicate->route != route || duplicate->intent != m.view.intent);
         if (duplicate && !conflict) {
             // 预留时的 ACCEPTED 还没有进入 outbox，不能向并发请求谎报接单。
             if (duplicate->publishing) return CUBEE_AGAIN;
@@ -313,7 +314,7 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
             slot->handle = ++d->sequence;
             slot->receipt[0] = {stamp, slot->handle};
             slot->route = route;
-            slot->intent = intent;
+            slot->intent = m.view.intent;
             slot->message = std::move(m);
         }
     }

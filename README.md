@@ -32,7 +32,7 @@ idf.py build
 
 - `cubee_session_create` 保留原有订阅和重连行为。需要更严格的会话策略时，使用 `cubee_session_create_with_policy`。策略全零与旧入口一致。`drop_retained` 丢弃保留的命令和响应，`require_qos1` 要求两次订阅都获准 QoS 1。
 - `report_rejection` 使 `cubee_session_service` 在永久拒绝并回收客户端后返回一次 `CUBEE_REJECTED`。调用方决定是否暂停服务和何时恢复。服务器暂不可用仍走退避。
-- `cubee_device_register_command` 维持按请求编号去重。普通命令可用 `cubee_device_register_command_with_intent` 额外比较语义键。键应仅反映目标操作，避免使用重发时间。仅在路由启用该检查时，复用同一请求编号改变操作会返回 `BAD_PAYLOAD`。
+- `cubee_device_register_command` 维持按请求编号去重。普通命令可用 `cubee_device_register_command_with_intent` 额外比较语义键。键应仅反映目标操作，避免使用重发时间。每次接收计算一次，校验和执行回调可从 `cubee_message_t.intent` 读取同一个键。未注册时该字段为零。更新头文件后需重新编译调用方。仅在路由启用该检查时，复用同一请求编号改变操作会返回 `BAD_PAYLOAD`。
 - 消息回调通过 `cubee_message_t.root` 借用完整 JSON。只在回调内读取，异步任务复制所需字段。异步动作可以 `CUBEE_CANCELLED` 完成。用 `cubee_device_pending` 查询未完成动作或未确认的普通回执，升级前仍需由产品阻止新的操作进入。
 
 ### 从 v0.3.0 升级

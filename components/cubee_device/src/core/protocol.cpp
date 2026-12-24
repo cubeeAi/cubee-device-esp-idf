@@ -138,7 +138,7 @@ cubee_status_t parse(Message &m, bool command)
     auto get = [&](const char *name) { return cJSON_GetObjectItemCaseSensitive(m.root.get(), name); };
     const char *id = cJSON_GetStringValue(get("reqId"));
     if (!valid_text(id, 128)) return CUBEE_INVALID;
-    m.view = {id, cJSON_GetStringValue(get("type")), get("payload"), get("extensions"), wire, m.size, m.root.get()};
+    m.view = {id, cJSON_GetStringValue(get("type")), get("payload"), get("extensions"), wire, m.size, m.root.get(), 0};
     const auto *schema = get("schemaVersion");
     if (!cJSON_IsNumber(schema) || schema->valuedouble != 1 || !valid_text(m.view.type, 64) ||
         !timestamp(get("ts")) || (m.view.extensions && !cJSON_IsObject(m.view.extensions)) ||
