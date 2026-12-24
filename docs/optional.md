@@ -1,10 +1,10 @@
 # 选配组件接入
 
-目标为 ESP-IDF 5.5.3 的 ESP32、ESP32-C3 和 ESP32-S3。按产品能力从下表选择。每一行在产品的 `main/idf_component.yml` 里对应一个 Git 子目录，所有条目使用同一 tag。只使用其中一项也可以独立构建。新产品可直接[生成独立消费工程](product.md)。
+下列接入步骤以 ESP-IDF 5.5.3 为例，适用于 ESP32、ESP32-C3 和 ESP32-S3。按产品需求在 `main/idf_component.yml` 中声明组件，同一工程使用同一个 Git 标签或提交。新产品可直接[生成独立工程](product.md)。
 
 | 组件 | 何时引入 | 依赖的其他 Cubee 组件 |
 | --- | --- | --- |
-| [cubee_log](../components/cubee_log/include/cubee_log.h) | [实时诊断日志](#实时诊断日志) | 无，使用 IDF json、esp_partition、esp_hw_support |
+| [cubee_log](../components/cubee_log/include/cubee_log.h) | [实时诊断日志](#实时诊断日志)，当前位于 `main` | 无，使用 IDF json、esp_partition、esp_hw_support |
 | [cubee_identity](../components/cubee_identity/include/cubee_identity.h) | 从只读出厂分区验证身份和端点 | 无 |
 | [cubee_session](../components/cubee_session/include/cubee_session.h) | 由 SDK 管理 TLS、双订阅、收发和重连 | cubee_device |
 | [cubee_device](../components/cubee_device/include/cubee_device.h) | 普通命令与专有路由 | 无 |
@@ -70,7 +70,7 @@ if (body) {
 
 - **内存预算。** 常驻量只统计完整记录或替代它的终态缓冲和指针。首次启动无记录时不申请完整记录。读取旧记录、预检后接单以及收到需核对旧任务的下发时，需有一块 20,032 字节的连续堆空间。还要为工作任务、原文、验签、TLS 和下载留出内存。资源不足时初始化失败或拒绝接单，保留旧记录。终态出队成功后释放该块，日常重连只读内存中的终态。
 - **掉电边界。** 每条新进度先写入再发布。下载、校验和安装阶段收到 PUBACK 后，队列变空时把出队结果合并到下一次写入。在此之前掉电，可能再次发送已确认的进度，沿用原信封、`reportId` 和 `eventSeq`。重启后按实际槽位判断中断或回滚，不续刷。切换启动槽前的进度及其确认、恢复补报和终态仍单独提交。提交失败禁止激活镜像。
-- **升级和回退。** 继续使用原来的 `ota_state/ota/execution`，不用清空状态分区。按[本地验证](../README.md#5-本地验证)分别编译两个版本，交换原始记录，覆盖接单后掉电、启动成功、启动回滚及再次切回后的终态重放。主机测试模拟 NVS、网络与分区。产品仍需上板核实实际分区、连续可用堆、断电恢复和回退。
+- **升级和回退。** 继续使用原来的 `ota_state/ota/execution`，不用清空状态分区。按[本地验证](testing.md#主机回归)分别编译两个版本，交换原始记录，覆盖接单后掉电、启动成功、启动回滚及再次切回后的终态重放。主机测试模拟 NVS、网络与分区。产品仍需上板核实实际分区、连续可用堆、断电恢复和回退。
 
 ### 并发与离线恢复
 

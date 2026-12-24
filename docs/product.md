@@ -1,10 +1,10 @@
 # 从空目录接入新产品
 
-本页适用于 ESP-IDF 5.5.3，目标为 ESP32-C3、ESP32 或 ESP32-S3。已有客户端可继续使用[协议核心](../README.md#2-接入已有客户端)。新工程可直接使用[生成器](../tools/new_product.py)，模板的网络入口见 [main.c](../examples/product/main/main.c)。
+本页适用于 ESP-IDF 5.5.3，目标为 ESP32-C3、ESP32 或 ESP32-S3。新工程可使用[生成器](../tools/new_product.py)，模板的网络入口见 [main.c](../examples/product/main/main.c)。如果已有 MQTT 客户端并计划继续使用，请参阅[协议核心接入指南](client.md)。
 
 ## 1. 生成工程
 
-在 SDK 根目录运行以下命令。生成器只写新目录，不联网、不覆盖已有工程。构建时需要 GitHub 仓库只读权限和已激活的 IDF 环境。
+在 SDK 根目录运行以下命令。生成器只写新目录，不联网、不覆盖已有工程。构建时需要访问 GitHub 和已激活的 ESP-IDF 5.5.3 环境。
 
 ```bash
 # 标准配置只引入身份读取、会话和会话依赖的普通命令核心。
