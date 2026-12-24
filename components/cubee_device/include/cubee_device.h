@@ -31,7 +31,7 @@ typedef enum {
 // 执行回调返回 DEFERRED 时，产品需要保留 handle 并最终调用 complete。
 typedef enum {
     CUBEE_DONE, CUBEE_BAD_PAYLOAD, CUBEE_BUSY, CUBEE_UNSUPPORTED_TYPE,
-    CUBEE_SAFETY_LIMIT, CUBEE_INTERNAL_ERROR, CUBEE_DEFERRED
+    CUBEE_SAFETY_LIMIT, CUBEE_INTERNAL_ERROR, CUBEE_DEFERRED, CUBEE_CANCELLED
 } cubee_result_t;
 
 // 以下所有指针仅在所属回调中有效。原始数据保留数字精度，禁止记录敏感扩展。
@@ -43,6 +43,7 @@ typedef struct {
     const cJSON *extensions;
     const char *wire;
     size_t size;
+    const cJSON *root; // 借用的完整信封，仅在消息回调期间有效。
 } cubee_message_t;
 
 // 传输回调必须同步复制到当前会话的 QoS 1 outbox，禁止等待 PUBACK。
@@ -86,6 +87,12 @@ typedef struct {
 // 仍有在途动作或未确认结果时 destroy 返回 FULL，不释放实例。
 cubee_status_t cubee_device_create(const cubee_config_t *config, cubee_device_t **out);
 cubee_status_t cubee_device_register_command(cubee_device_t *d, const cubee_route_t *route);
+
+// 可选的命令语义标识。回调在校验前执行，需容忍缺失字段，不能有副作用。
+// 相同 reqId 下的标识或路由不同返回 BAD_PAYLOAD。原注册入口仍仅按 reqId 去重。
+typedef uint64_t (*cubee_intent_fn)(const cubee_message_t *message);
+cubee_status_t cubee_device_register_command_with_intent(cubee_device_t *d,
+    const cubee_route_t *route, cubee_intent_fn intent);
 cubee_status_t cubee_device_destroy(cubee_device_t *d);
 
 // Wi-Fi 回调按事件顺序输入。换网、重建后需过滤旧驱动事件。
@@ -135,6 +142,8 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
 
 // 由一个业务 worker 调用。每次最多补发一条回执或执行一条命令。
 // SEND_FAILED 时按发送额度恢复后再 poll，已执行的操作绝不因发送失败而重做。
+// 升级前检查是否仍有已接单的动作或待确认的终态。
+bool cubee_device_pending(cubee_device_t *d);
 cubee_status_t cubee_device_poll(cubee_device_t *d);
 cubee_status_t cubee_device_complete(cubee_device_t *d, uint64_t handle,
                                      cubee_result_t result);

@@ -29,6 +29,7 @@ struct Assembly {
 struct Route {
     char type[65]{};
     cubee_route_t fn{};
+    cubee_intent_fn intent = nullptr;
 };
 
 // 发送状态与业务状态分开。ticket 在调用 enqueue 前分配，
@@ -47,7 +48,7 @@ enum class State { Empty, Reserved, Queued, Running, Finished };
 // publishing 防止并发重放与完成操作互相越过，同时禁止淘汰发送中的缓存。
 struct Record {
     char id[129]{};
-    uint64_t handle = 0;
+    uint64_t handle = 0, intent = 0; // 属性重投校验
     State state = State::Empty;
     Receipt receipt[2]{};
     bool publishing = false;

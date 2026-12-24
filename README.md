@@ -1,6 +1,6 @@
 # Cubee ESP32 设备接入 SDK
 
-当前源码面向 ESP-IDF 5.5.3，按需引入 8 个组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
+当前源码支持 ESP-IDF 5.5.3，协议、会话、身份、配网、版本、OTA 与日志组件同时适配 ESP-IDF 6.1.0。可按需引入 8 个组件。公开接口使用 C，内部复用桌宠的 C++ 恢复策略，支持 ESP32-C3、ESP32 和 ESP32-S3。一个实例处理一个设备身份和一条 MQTT 会话。
 
 **新产品**可使用[工程生成器和接入指南](docs/product.md)。下例创建独立的 4 MiB 新板工程，包含只读身份、MQTT 会话和普通命令。常供电设备使用 `--deskpet`，电池设备可省略。构建前按产品核对分区和出厂配置。
 
@@ -25,6 +25,15 @@ idf.py build
 | 实时诊断日志（源码新增） | `cubee_log` | [采集与组包 API](components/cubee_log/include/cubee_log.h) · [接入说明](docs/optional.md#实时诊断日志) |
 | 掉线原因与恢复事件 | `cubee_net_diag` | [网络诊断 API](components/cubee_net_diag/include/cubee_net_diag.h) |
 | 热点配网、试连和保存 | `cubee_provisioning` | [配网 API](components/cubee_provisioning/include/cubee_provisioning.h) · [离线页面](components/cubee_provisioning/cubee_setup.html) |
+
+### 使用 main 上的新接口
+
+使用包含以下接口的同一 SDK 提交并重新编译相关组件。已有 v0.4.0 标签保持原样。5.5.3 继续使用 IDF 自带的 JSON、MQTT 和 mbedTLS 3。6.1.0 通过组件管理器解析 cJSON、MQTT 依赖，版本和 OTA 组件使用 PSA 接口。请保留原有 OTA 分区、签名算法和设备身份。
+
+- `cubee_session_create` 保留原有订阅和重连行为。需要更严格的会话策略时，使用 `cubee_session_create_with_policy`。策略全零与旧入口一致。`drop_retained` 丢弃保留的命令和响应，`require_qos1` 要求两次订阅都获准 QoS 1。
+- `report_rejection` 使 `cubee_session_service` 在永久拒绝并回收客户端后返回一次 `CUBEE_REJECTED`。调用方决定是否暂停服务和何时恢复。服务器暂不可用仍走退避。
+- `cubee_device_register_command` 维持按请求编号去重。普通命令可用 `cubee_device_register_command_with_intent` 额外比较语义键。键应仅反映目标操作，避免使用重发时间。仅在路由启用该检查时，复用同一请求编号改变操作会返回 `BAD_PAYLOAD`。
+- 消息回调通过 `cubee_message_t.root` 借用完整 JSON。只在回调内读取，异步任务复制所需字段。异步动作可以 `CUBEE_CANCELLED` 完成。用 `cubee_device_pending` 查询未完成动作或未确认的普通回执，升级前仍需由产品阻止新的操作进入。
 
 ### 从 v0.3.0 升级
 

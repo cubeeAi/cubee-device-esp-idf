@@ -31,6 +31,8 @@ struct cubee_session {
     std::mutex lock;
     esp_mqtt_client_handle_t client = nullptr;
     uint64_t generation = 0;
+    cubee_session_policy_t policy{};
+    bool rejected = false; // 永久拒绝交给产品处理，避免反复鉴权。
     bool closing = false;
     bool started = false;
     bool upstream = false;
@@ -60,7 +62,7 @@ void confirm(cubee_session_t &s, uint64_t gen, const Binding &b)
     s.config.wake(s.config.ctx);
 }
 
-void disconnected(cubee_session_t &s, uint64_t gen);
+void disconnected(cubee_session_t &s, uint64_t gen, bool rejected = false);
 
 // 发送线程在调用 enqueue 前预留票据，返回后才知道 packet ID。ESP-MQTT 的事件
 // 回调可能已持有内部锁，不能在另一线程持有本地锁跨过 enqueue。只临时接收本轮
@@ -152,11 +154,12 @@ cubee_status_t enqueue(cubee_session_t &s, uint64_t gen, const char *topic, cons
 }
 
 // 事件上下文仅在对应客户端存活期使用，断线时先关入口，销毁由网络任务完成。
-void disconnected(cubee_session_t &s, uint64_t gen)
+void disconnected(cubee_session_t &s, uint64_t gen, bool rejected)
 {
     {
         Guard guard(s.lock);
         if (s.generation != gen || s.closing) return;
+        s.rejected = rejected;
         s.closing = true;
     }
     cubee_device_disconnected(s.device, gen);
@@ -183,10 +186,23 @@ void event_handler(void *ctx, esp_event_base_t, int32_t id, void *data)
     }
     case MQTT_EVENT_SUBSCRIBED: {
         int grant = e->data_len == 1 && e->data ? static_cast<unsigned char>(e->data[0]) : -1;
-        if (cubee_device_suback(s.device, gen, e->msg_id, grant) == CUBEE_REJECTED) disconnected(s, gen);
+        if (s.policy.require_qos1 && grant != 1) grant = -1;
+        if (cubee_device_suback(s.device, gen, e->msg_id, grant) == CUBEE_REJECTED)
+            disconnected(s, gen, s.policy.report_rejection);
         break;
     }
+    case MQTT_EVENT_ERROR:
+        if (s.policy.report_rejection && e->error_handle &&
+            e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
+            disconnected(s, gen, e->error_handle->connect_return_code != MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE);
+        break;
     case MQTT_EVENT_DATA: {
+        // 过滤保留消息时同时清除半包，避免后续片段拼接到旧消息。
+        if (s.policy.drop_retained && e->retain) {
+            const cubee_fragment_t invalid{};
+            cubee_device_receive(s.device, gen, &invalid);
+            break;
+        }
         const cubee_fragment_t frame{e->topic, e->topic_len, e->data, e->data_len,
                                      e->current_data_offset, e->total_data_len};
         cubee_device_receive(s.device, gen, &frame);
@@ -270,6 +286,13 @@ cubee_status_t start(cubee_session_t &s, uint64_t gen)
 // 桥接产品原有的时钟和回调上下文。普通命令的票据不经过产品上行回调。
 cubee_status_t cubee_session_create(const cubee_session_config_t *cfg, cubee_session_t **out)
 {
+    return cubee_session_create_with_policy(cfg, nullptr, out);
+}
+
+// 明确选择策略的产品可要求 QoS 1 和拒绝通知，不改变旧配置结构体。
+cubee_status_t cubee_session_create_with_policy(const cubee_session_config_t *cfg,
+    const cubee_session_policy_t *policy, cubee_session_t **out)
+{
     if (!out) return CUBEE_INVALID;
     *out = nullptr;
     if (!cfg || !cfg->clock_ms || !cfg->wake || !valid_host(cfg->host) ||
@@ -279,6 +302,7 @@ cubee_status_t cubee_session_create(const cubee_session_config_t *cfg, cubee_ses
     auto *s = new (std::nothrow) cubee_session_t;
     if (!s) return CUBEE_NO_MEMORY;
     s->config = *cfg;
+    if (policy) s->policy = *policy;
     cubee_config_t core{};
     core.ctx = s;
     core.device_id = cfg->device_id;
@@ -325,6 +349,11 @@ cubee_status_t cubee_session_service(cubee_session_t *s, bool inhibit, cubee_act
     if (closing) {
         auto status = retire(*s);
         if (status != CUBEE_OK) return status;
+        Guard guard(s->lock);
+        if (s->rejected) {
+            s->rejected = false;
+            return CUBEE_REJECTED;
+        }
     }
     // 已有客户端时无需每轮读取产品时钟，只有建立新连接必须先有可信 UTC。
     const bool trusted = !s->client && s->config.clock_ms(s->config.ctx) >= 1700000000000ULL;

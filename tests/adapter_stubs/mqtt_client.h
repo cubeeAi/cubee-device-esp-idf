@@ -7,7 +7,9 @@ using esp_event_base_t = const char *;
 using event_fn = void (*)(void *, esp_event_base_t, int32_t, void *);
 struct test_client { event_fn event; void *arg; };
 using esp_mqtt_client_handle_t = test_client *;
+struct Error { int error_type, connect_return_code; };
 enum {
+    MQTT_EVENT_ERROR, MQTT_ERROR_TYPE_CONNECTION_REFUSED, MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE,
     MQTT_EVENT_ANY, MQTT_EVENT_CONNECTED, MQTT_EVENT_DISCONNECTED, MQTT_EVENT_SUBSCRIBED,
     MQTT_EVENT_DATA, MQTT_EVENT_PUBLISHED, MQTT_EVENT_DELETED, MQTT_TRANSPORT_OVER_SSL
 };
@@ -16,6 +18,8 @@ struct esp_mqtt_event_t {
     int msg_id;
     const char *data, *topic;
     int data_len, topic_len, current_data_offset, total_data_len;
+    int retain = 0;
+    Error *error_handle = nullptr;
 };
 struct esp_mqtt_client_config_t {
     struct {

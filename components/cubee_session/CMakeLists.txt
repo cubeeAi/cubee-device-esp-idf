@@ -1,6 +1,11 @@
 # 会话只依赖普通协议核心，不拉入出厂分区、OTA、配网或版本组件。
+# IDF 6 将 mqtt 移至组件注册表，5.5.3 使用框架内置实现。
+set(cubee_mqtt mqtt)
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+    set(cubee_mqtt espressif__mqtt)
+endif()
 idf_component_register(SRCS "src/session.cpp" INCLUDE_DIRS "include"
-    REQUIRES cubee_device PRIV_REQUIRES mqtt mbedtls esp_timer esp_hw_support pthread)
+    REQUIRES cubee_device PRIV_REQUIRES ${cubee_mqtt} mbedtls esp_timer esp_hw_support pthread)
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
 if(NOT CONFIG_MQTT_TRANSPORT_SSL OR NOT CONFIG_MBEDTLS_CERTIFICATE_BUNDLE OR CONFIG_MQTT_DISABLE_API_LOCKS)
     message(FATAL_ERROR "cubee_session requires MQTT TLS, certificate bundle and ESP-MQTT API locks")

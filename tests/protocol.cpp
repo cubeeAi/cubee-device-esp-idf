@@ -80,14 +80,19 @@ struct Fixture {
         ++f.changes;
     }
 
-    explicit Fixture(bool ready = true)
+    explicit Fixture(bool ready = true, cubee_intent_fn intent = nullptr)
     {
         cubee_config_t cfg{"test", this, send, clock,
             [](void *ctx) { ++static_cast<Fixture *>(ctx)->wakes; }, changed, handoff};
         assert(cubee_device_create(&cfg, &d) == CUBEE_OK);
         const cubee_route_t normal{"set", this, validate, execute, nullptr};
         const cubee_route_t special{"persist", this, nullptr, nullptr, handoff};
-        assert(cubee_device_register_command(d, &normal) == CUBEE_OK);
+        if (intent) {
+            assert(cubee_device_register_command_with_intent(d, &normal, intent) == CUBEE_OK);
+            assert(cubee_device_register_command_with_intent(d, &special, intent) == CUBEE_INVALID);
+        } else {
+            assert(cubee_device_register_command(d, &normal) == CUBEE_OK);
+        }
         assert(cubee_device_register_command(d, &normal) == CUBEE_INVALID);
         assert(cubee_device_register_command(d, &special) == CUBEE_OK);
         assert(!cubee_device_begin(d));
@@ -351,8 +356,37 @@ void failed_subscription()
 }
 } // namespace
 
+// 新能力按路由选择。旧注册入口保留仅按 reqId 重放的约定。
+void intent_and_cancel()
+{
+    static_assert(CUBEE_DEFERRED == 6, "preserve original result codes");
+    const auto a = wire("r", R"(,"payload":{"enabled":true})");
+    const auto b = wire("r", R"(,"payload":{"enabled":false})");
+    Fixture legacy;
+    assert(legacy.input(a) == CUBEE_OK && cubee_device_poll(legacy.d) == CUBEE_OK);
+    assert(legacy.input(b) == CUBEE_REPLAY && legacy.actions == 1);
+
+    Fixture f(true, [](const cubee_message_t *m) -> uint64_t {
+        assert(cJSON_GetObjectItemCaseSensitive(m->root, "payload") == m->payload);
+        return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m->payload, "enabled"));
+    });
+    f.async = true;
+    assert(!cubee_device_pending(f.d));
+    assert(f.input(a) == CUBEE_OK && cubee_device_pending(f.d));
+    assert(f.input(b) == CUBEE_REJECTED && f.sent.back().find("BAD_PAYLOAD") != std::string::npos);
+    assert(cubee_device_poll(f.d) == CUBEE_OK && f.actions == 1);
+    f.confirm = false;
+    assert(cubee_device_complete(f.d, f.handle, CUBEE_CANCELLED) == CUBEE_OK);
+    assert(f.sent.back().find("CANCELLED") != std::string::npos && cubee_device_pending(f.d));
+    assert(cubee_device_puback(f.d, f.tickets.back()) == CUBEE_OK && !cubee_device_pending(f.d));
+    f.confirm = true;
+    assert(f.input(a) == CUBEE_REPLAY && f.sent.back().find("CANCELLED") != std::string::npos);
+    assert(!f.changes && f.actions == 1);
+}
+
 int main()
 {
+    intent_and_cancel();
     fragmented();
     invalid();
     failures();

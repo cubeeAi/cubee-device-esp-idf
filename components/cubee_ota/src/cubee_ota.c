@@ -20,7 +20,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mbedtls/sha256.h"
+#include "cubee_sha256.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_timer.h"
@@ -160,7 +160,7 @@ static bool queue_report(const char *status, uint32_t progress, const char *erro
     char reported_at[21]; if (!report_time(reported_at)) return false;
     unsigned char device_digest[32];
     const char *device_id = g_config.device_id;
-    if (mbedtls_sha256((const unsigned char *)device_id, strlen(device_id), device_digest, 0) != 0) return false;
+    if (!cubee_sha256((const unsigned char *)device_id, strlen(device_id), device_digest)) return false;
     char report_id[100];
     snprintf(report_id, sizeof(report_id), "ota-%02x%02x%02x%02x-%" PRId64 "-%u-%u", device_digest[0], device_digest[1], device_digest[2], device_digest[3],
              g_ota->device_task_id, (unsigned)g_ota->attempt, (unsigned)(g_ota->event_seq + 1));
@@ -273,7 +273,7 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
         .timeout_ms = 5000, .disable_auto_redirect = true, .buffer_size = 4096};
     esp_http_client_handle_t http = esp_http_client_init(&config);
     esp_ota_handle_t handle = 0; bool opened = false, writing = false, valid = false;
-    mbedtls_sha256_context sha; mbedtls_sha256_init(&sha);
+    cubee_sha256_t sha = CUBEE_SHA256_INIT;
     if (http == NULL || esp_http_client_open(http, 0) != ESP_OK) goto cleanup;
     opened = true;
     int64_t content_size = esp_http_client_fetch_headers(http);
@@ -286,7 +286,7 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
     if (!time_allowed(plan, until_ms)) { *error = "DOWNLOAD_TIMEOUT"; *message = "OTA 下载预算已耗尽"; goto cleanup; }
     if (esp_ota_begin(target, plan->file_size, &handle) != ESP_OK) { *error = "INSTALL_FAILED"; *message = "目标槽位擦除失败"; goto cleanup; }
     writing = true;
-    if (mbedtls_sha256_starts(&sha, 0) != 0) goto cleanup;
+    if (!cubee_sha256_begin(&sha)) goto cleanup;
     uint32_t received = 0, reported_progress = 0;
     while (time_allowed(plan, until_ms)) {
         process_waiting_requests();
@@ -301,7 +301,7 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
         }
         if ((uint32_t)bytes > plan->file_size - received) { *error = "SIZE_MISMATCH"; *message = "下载字节数超出签名清单"; goto cleanup; }
         if (esp_ota_write(handle, buffer, (size_t)bytes) != ESP_OK) { *error = "INSTALL_FAILED"; *message = "非活动槽位写入失败"; goto cleanup; }
-        if (mbedtls_sha256_update(&sha, buffer, (size_t)bytes) != 0) goto cleanup;
+        if (!cubee_sha256_update(&sha, buffer, (size_t)bytes)) goto cleanup;
         received += (uint32_t)bytes;
         uint32_t progress = (uint32_t)((uint64_t)received * 60 / plan->file_size);
         if (progress >= reported_progress + 20) {
@@ -313,7 +313,7 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
     if (received != plan->file_size) { *error = "SIZE_MISMATCH"; *message = "下载未得到完整固件"; goto cleanup; }
     if (!enter_phase(OTA_VERIFYING, "VERIFYING", 70, until_ms)) goto cleanup;
     unsigned char digest[32]; char actual_sha[65];
-    if (mbedtls_sha256_finish(&sha, digest) != 0) goto cleanup;
+    if (!cubee_sha256_finish(&sha, digest)) goto cleanup;
     for (size_t i = 0; i < 32; ++i) snprintf(actual_sha + i * 2, 3, "%02x", digest[i]);
     if (strcmp(actual_sha, plan->sha256) != 0) { *error = "SHA256_MISMATCH"; *message = "固件完整包 SHA-256 校验失败"; goto cleanup; }
     esp_err_t end_result = esp_ota_end(handle); writing = false;
@@ -329,7 +329,7 @@ cleanup:
     if (writing) esp_ota_abort(handle);
     if (opened) esp_http_client_close(http);
     if (http) esp_http_client_cleanup(http);
-    mbedtls_sha256_free(&sha); free(buffer); return valid;
+    cubee_sha256_free(&sha); free(buffer); return valid;
 }
 
 /** @brief 消费已保存任务；ACK 和阶段先获得 Broker 发布确认，再下载、设置启动槽位及重启。 */

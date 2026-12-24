@@ -32,9 +32,19 @@ typedef struct {
 // 创建唯一协议核心，不启动网络。通过借用的核心注册路由、输入 Wi-Fi 事件并调用
 // poll / complete。连接代次、MQTT 事件、恢复调度和核心销毁由本组件独占。
 cubee_status_t cubee_session_create(const cubee_session_config_t *config, cubee_session_t **out);
+
+// 全零与原创建入口行为一致。策略在创建时复制，调用方无需保留指针。
+typedef struct {
+    bool drop_retained;    // 忽略保留的命令与响应，并丢弃未完成的片段。
+    bool require_qos1;     // 命令和响应订阅均须获准 QoS 1。
+    bool report_rejection; // 永久拒绝在回收后由 service 返回一次 CUBEE_REJECTED。
+} cubee_session_policy_t;
+cubee_status_t cubee_session_create_with_policy(const cubee_session_config_t *config,
+    const cubee_session_policy_t *policy, cubee_session_t **out);
 cubee_device_t *cubee_session_device(cubee_session_t *session);
 
 // 在同一个网络任务定期调用，不可从 MQTT 回调执行。产品执行返回的 Wi-Fi 动作，
+// 收到拒绝后如需暂停重试，由调用方暂停 service，直到身份或网络条件改变。
 // 按真实顺序回送事件。inhibit_wifi_reset 在配网、升级等不宜重启驱动的窗口置位。
 cubee_status_t cubee_session_service(cubee_session_t *session, bool inhibit_wifi_reset,
                                      cubee_action_t *wifi_action);

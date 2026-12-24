@@ -50,15 +50,23 @@ static const Route *lookup(const cubee_device_t &d, const char *type)
 
 cubee_status_t cubee_device_register_command(cubee_device_t *d, const cubee_route_t *route)
 {
+    return cubee_device_register_command_with_intent(d, route, nullptr);
+}
+
+// 专项接管的重放由产品负责，语义键只适用于协议核心管理的普通命令。
+cubee_status_t cubee_device_register_command_with_intent(cubee_device_t *d,
+    const cubee_route_t *route, cubee_intent_fn intent)
+{
     if (!d || !route || !valid_text(route->type, 64)) return CUBEE_INVALID;
     const bool ordinary = route->validate && route->execute && !route->handoff;
     const bool delegated = !route->validate && !route->execute && route->handoff;
-    if (!ordinary && !delegated) return CUBEE_INVALID;
+    if (!ordinary && (!delegated || intent)) return CUBEE_INVALID;
     Guard lock(d->mutex);
     if (d->session || lookup(*d, route->type)) return CUBEE_INVALID;
     if (d->route_count == CUBEE_ROUTES) return CUBEE_FULL;
     auto &slot = d->routes[d->route_count++];
     std::strcpy(slot.type, route->type);
+    slot.intent = intent;
     slot.fn = *route;
     slot.fn.type = slot.type;
     return CUBEE_OK;
@@ -107,8 +115,14 @@ constexpr Code codes[] = {
     {"DONE", "command completed"}, {"BAD_PAYLOAD", "invalid payload"},
     {"BUSY", "device busy"}, {"UNSUPPORTED_TYPE", "unsupported command"},
     {"SAFETY_LIMIT", "safety limit"}, {"INTERNAL_ERROR", "command failed"},
-    {"ACCEPTED", "command queued"}
+    {"ACCEPTED", "command queued"}, {"CANCELLED", "command cancelled"}
 };
+
+// 保持原有 DEFERRED 数值不变，取消和失败一样是终态。
+bool terminal(cubee_result_t result)
+{
+    return unsigned(result) < CUBEE_DEFERRED || result == CUBEE_CANCELLED;
+}
 
 // reqId 已拒绝控制字符，只需转义双引号和反斜线。使用原始时间和序号重放。
 bool emit(cubee_device_t &d, uint64_t session, const char *id,
@@ -246,20 +260,26 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
         return command ? reject(*d, session, id, CUBEE_BAD_PAYLOAD) : status;
 
     const Route *route = command ? lookup(*d, m.view.type) : nullptr;
+    // 同一 reqId 不能借另一个属性值重放旧的成功结果。
+    const uint64_t intent = route && route->intent ? route->intent(&m.view) : 0;
     Record *duplicate = nullptr;
+    bool conflict = false;
     bool final = false;
     {
         Guard lock(d->mutex);
         if (!d->live(session)) return CUBEE_STALE;
         // 专项命令自行核对任务身份，不能误重放普通命令的同名回执。
         if (command && !(route && route->fn.handoff)) duplicate = find(*d, id);
-        if (duplicate) {
+        conflict = duplicate && (duplicate->route->intent || (route && route->intent)) &&
+                   (duplicate->route != route || duplicate->intent != intent);
+        if (duplicate && !conflict) {
             // 预留时的 ACCEPTED 还没有进入 outbox，不能向并发请求谎报接单。
             if (duplicate->publishing) return CUBEE_AGAIN;
             duplicate->publishing = true;
             final = duplicate->state == State::Finished && duplicate->receipt[0].submitted;
         }
     }
+    if (conflict) return reject(*d, session, id, CUBEE_BAD_PAYLOAD);
     if (duplicate) {
         const auto rc = publish(*d, *duplicate, session, final);
         return rc == CUBEE_OK ? CUBEE_REPLAY : rc;
@@ -273,7 +293,7 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
     if (fn.handoff) return fn.handoff(fn.ctx, &m.view) ? CUBEE_OK : CUBEE_REJECTED;
     const auto validation = fn.validate(fn.ctx, &m.view);
     if (validation != CUBEE_DONE) {
-        const auto error = unsigned(validation) < CUBEE_DEFERRED ? validation : CUBEE_INTERNAL_ERROR;
+        const auto error = terminal(validation) ? validation : CUBEE_INTERNAL_ERROR;
         return reject(*d, session, id, error);
     }
 
@@ -293,6 +313,7 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
             slot->handle = ++d->sequence;
             slot->receipt[0] = {stamp, slot->handle};
             slot->route = route;
+            slot->intent = intent;
             slot->message = std::move(m);
         }
     }
@@ -303,7 +324,7 @@ cubee_status_t cubee_device_receive(cubee_device_t *d, uint64_t session,
 // 即使重放占用了发送权也先冻结结果，下一次 poll 自动补发。
 cubee_status_t cubee_device_complete(cubee_device_t *d, uint64_t handle, cubee_result_t result)
 {
-    if (!d || !handle || unsigned(result) >= CUBEE_DEFERRED) return CUBEE_INVALID;
+    if (!d || !handle || !terminal(result)) return CUBEE_INVALID;
     const auto stamp = d->config.clock_ms(d->config.ctx);
     Record *target = nullptr;
     uint64_t session;
@@ -321,6 +342,17 @@ cubee_status_t cubee_device_complete(cubee_device_t *d, uint64_t handle, cubee_r
         session = d->session;
     }
     return publish(*d, *target, session, true);
+}
+
+// 除已由服务端确认的结果外，接单记录在升级重启前不可丢失。
+bool cubee_device_pending(cubee_device_t *d)
+{
+    if (!d) return false;
+    Guard lock(d->mutex);
+    for (const auto &r : d->records)
+        if (r.publishing || (r.state != State::Empty && (r.state != State::Finished || !r.receipt[1].confirmed)))
+            return true;
+    return false;
 }
 
 // 只有一个业务 worker 领取任务。优先偿还已执行动作的回执，
@@ -362,7 +394,7 @@ cubee_status_t cubee_device_poll(cubee_device_t *d)
     const auto result = route->fn.execute(route->fn.ctx, handle, &m.view);
     if (result == CUBEE_DEFERRED) return CUBEE_OK;
     return cubee_device_complete(d, handle,
-        unsigned(result) < CUBEE_DEFERRED ? result : CUBEE_INTERNAL_ERROR);
+        terminal(result) ? result : CUBEE_INTERNAL_ERROR);
 }
 
 // 仅接收当前票据。迟到的 PUBACK 不得释放已复用的缓存，也不能触发业务完成。

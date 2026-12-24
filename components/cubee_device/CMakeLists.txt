@@ -1,9 +1,14 @@
 # 仅暴露 C 头与 cJSON。MQTT、Wi-Fi、NVS 等资源继续由消费工程持有。
+# IDF 6 将 json 移至组件注册表，5.5.3 使用框架内置实现。
+set(cubee_json json)
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+    set(cubee_json espressif__cjson)
+endif()
 idf_component_register(
     SRCS "src/core/device.cpp" "src/core/protocol.cpp"
          "src/core/network_recovery.cpp" "src/core/session.cpp"
     INCLUDE_DIRS "include"
-    REQUIRES json
+    REQUIRES ${cubee_json}
     PRIV_REQUIRES pthread)
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
 

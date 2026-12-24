@@ -11,7 +11,7 @@
 #include "esp_random.h"
 #include "esp_secure_boot.h"
 #include "esp_system.h"
-#include "mbedtls/sha256.h"
+#include "cubee_sha256.h"
 
 /** @brief 计算指定镜像原始包的完整 SHA-256，包括镜像末尾摘要；不使用 ELF 或分区摘要 API。 */
 static bool hash_image(const esp_partition_t *partition, uint32_t file_size, char output[65])
@@ -19,15 +19,15 @@ static bool hash_image(const esp_partition_t *partition, uint32_t file_size, cha
     if (partition == NULL || file_size == 0 || file_size > partition->size) return false;
     unsigned char *buffer = malloc(4096), digest[32];
     if (buffer == NULL) return false;
-    mbedtls_sha256_context sha; mbedtls_sha256_init(&sha);
-    bool valid = mbedtls_sha256_starts(&sha, 0) == 0;
+    cubee_sha256_t sha = CUBEE_SHA256_INIT;
+    bool valid = cubee_sha256_begin(&sha);
     for (uint32_t offset = 0; valid && offset < file_size;) {
         uint32_t bytes = file_size - offset; if (bytes > 4096) bytes = 4096;
-        valid = esp_partition_read(partition, offset, buffer, bytes) == ESP_OK && mbedtls_sha256_update(&sha, buffer, bytes) == 0;
+        valid = esp_partition_read(partition, offset, buffer, bytes) == ESP_OK && cubee_sha256_update(&sha, buffer, bytes);
         offset += bytes;
     }
-    valid = valid && mbedtls_sha256_finish(&sha, digest) == 0;
-    mbedtls_sha256_free(&sha); free(buffer);
+    valid = valid && cubee_sha256_finish(&sha, digest);
+    cubee_sha256_free(&sha); free(buffer);
     if (valid) for (size_t i = 0; i < 32; ++i) snprintf(output + i * 2, 3, "%02x", digest[i]);
     return valid;
 }

@@ -10,11 +10,12 @@
 #include <vector>
 
 // 保留已回收客户端的测试地址，用旧事件验证代次隔离，不访问真实网络。
-static test_client clients[12];
+static test_client clients[16];
 static test_client *active;
 static int created, destroyed, subscribed, next_mid = 10, occupied;
 static uint64_t now, utc, confirmed, last_generation;
 static unsigned executed, changed, wakes;
+static std::string received;
 static bool immediate, fail_start, fail_stop, full;
 static std::atomic_bool pause_send, paused;
 static std::vector<std::string> messages;
@@ -25,7 +26,7 @@ int64_t esp_timer_get_time() { return now * 1000; }
 uint32_t esp_random() { return 0; }
 test_client *esp_mqtt_client_init(const esp_mqtt_client_config_t *cfg)
 {
-    assert(!active && created < 12);
+    assert(!active && created < 16);
     assert(!strcmp(cfg->broker.address.hostname, "broker.invalid") && cfg->broker.address.port == 8883);
     assert(cfg->broker.address.transport == MQTT_TRANSPORT_OVER_SSL);
     assert(cfg->broker.verification.crt_bundle_attach && !cfg->broker.verification.skip_cert_common_name_check);
@@ -114,7 +115,7 @@ static void connected()
     event(MQTT_EVENT_CONNECTED);
     event(MQTT_EVENT_SUBSCRIBED, 2, "\1", 1);
     assert(!cubee_session_ready(session));
-    event(MQTT_EVENT_SUBSCRIBED, 1, "\0", 1);
+    event(MQTT_EVENT_SUBSCRIBED, 1, "\1", 1);
     assert(cubee_session_ready(session));
 }
 
@@ -134,6 +135,13 @@ int main()
     config.device_id = "unit"; config.secret = "fixture"; config.host = "broker.invalid";
     config.clock_ms = [](void *) { return utc; };
     config.wake = [](void *) { ++wakes; };
+    // 响应回调允许查询当前会话，完整复制响应后立即返回。
+    config.on_response = [](void *, const cubee_message_t *m) {
+        assert(cubee_session_ready(session) && received.empty());
+        assert(!strcmp(m->type, "openStream") && !strcmp(m->req_id, "room"));
+        received.assign(m->wire, m->size);
+        return true;
+    };
     config.published = [](void *, uint64_t gen, uint64_t ticket) {
         confirmed = ticket;
         last_generation = gen;
@@ -148,7 +156,8 @@ int main()
     config.host = "mqtt://invalid";
     assert(cubee_session_create(&config, &session) == CUBEE_INVALID);
     config.host = "broker.invalid";
-    assert(cubee_session_create(&config, &session) == CUBEE_OK);
+    const cubee_session_policy_t strict{true, true, true};
+    assert(cubee_session_create_with_policy(&config, &strict, &session) == CUBEE_OK);
     device = cubee_session_device(session);
     cubee_route_t route{};
     route.type = "test";
@@ -182,6 +191,13 @@ int main()
     event(MQTT_EVENT_SUBSCRIBED, 1, "\1", 1);
     event(MQTT_EVENT_SUBSCRIBED, 2, "\1", 1, nullptr, 0, 0, old);
     assert(!cubee_session_ready(session));
+    // 模拟重连后收到分片的保留命令，即使后半片没有 retain 标记也不能触发动作。
+    std::string old_control = R"({"schemaVersion":1,"reqId":"old","type":"test","ts":1})";
+    esp_mqtt_event_t old_msg{active, 0, old_control.c_str(), "cubee/unit/cmd", 9, 14, 0,
+                             int(old_control.size()), 1};
+    active->event(active->arg, nullptr, MQTT_EVENT_DATA, &old_msg);
+    event(MQTT_EVENT_DATA, 0, old_control.data() + 9, old_control.size() - 9, nullptr, 9, old_control.size());
+    assert(messages.empty() && !cubee_device_pending(device));
     command("one");
     assert(messages.size() == 1 && messages[0].find("cubee/unit/cmd/ack:") == 0);
     assert(!executed && cubee_device_poll(device) == CUBEE_AGAIN);
@@ -189,6 +205,18 @@ int main()
     auto gen = cubee_session_ready(session);
     assert(gen > original && wakes && cubee_device_poll(device) == CUBEE_OK);
     assert(changed == 1 && executed == 1 && messages.size() == 2);
+    // 长响应可能超过一个 MQTT 接收缓冲区。首片、旧连接和保留消息都不能触发回调。
+    std::string body = R"({"schemaVersion":1,"ts":1,"type":"openStream","reqId":"room","payload":{"data":")";
+    body.append(1300, 'x');
+    body += R"("}})";
+    event(MQTT_EVENT_DATA, 0, body.data(), body.size(), "cubee/unit/resp", 0, body.size(), old);
+    esp_mqtt_event_t retained{active, 0, body.data(), "cubee/unit/resp", int(body.size()), 15,
+                              0, int(body.size()), 1};
+    active->event(active->arg, nullptr, MQTT_EVENT_DATA, &retained);
+    event(MQTT_EVENT_DATA, 0, body.data(), 1024, "cubee/unit/resp", 0, body.size());
+    assert(received.empty());
+    event(MQTT_EVENT_DATA, 0, body.data() + 1024, body.size() - 1024, nullptr, 1024, body.size());
+    assert(received == body && messages.size() == 2);
     // 未确认的接单和终态按原顺序恢复，不重复动作或变化通知。
     event(MQTT_EVENT_DELETED, next_mid);
     reconnect();
@@ -228,6 +256,7 @@ int main()
     assert(service() == CUBEE_OK && active);
     event(MQTT_EVENT_CONNECTED);
     event(MQTT_EVENT_SUBSCRIBED, 1, "\x80", 1);
+    assert(service()==CUBEE_REJECTED && !active);
     assert(!cubee_session_ready(session));
     reconnect();
     gen = cubee_session_ready(session);
@@ -256,6 +285,41 @@ int main()
     immediate = true;
     assert(cubee_device_poll(device) == CUBEE_OK && cubee_device_poll(device) == CUBEE_OK);
     assert(executed == 4 && changed == 4);
+    assert(!cubee_device_pending(device));
+    // 服务暂不可用走退避，凭据拒绝交回业务层。
+    Error err{MQTT_ERROR_TYPE_CONNECTION_REFUSED, MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE};
+    esp_mqtt_event_t rejected{};
+    rejected.client = active;
+    rejected.error_handle = &err;
+    active->event(active->arg, nullptr, MQTT_EVENT_ERROR, &rejected);
+    reconnect();
+    rejected.client = active;
+    err.connect_return_code = 5;
+    active->event(active->arg, nullptr, MQTT_EVENT_ERROR, &rejected);
+    assert(service() == CUBEE_REJECTED && !active);
+    assert(cubee_session_destroy(session) == CUBEE_OK && created == destroyed);
+    // 旧入口仍允许降级为 QoS 0，并交付 retained 消息。
+    auto subscribe = [&]() {
+        device = cubee_session_device(session);
+        assert(cubee_device_wifi(device, CUBEE_WIFI_STARTED) == CUBEE_OK);
+        assert(cubee_device_wifi(device, CUBEE_WIFI_ASSOCIATED) == CUBEE_OK);
+        assert(cubee_device_wifi(device, CUBEE_WIFI_GOT_IP) == CUBEE_OK);
+        assert(service() == CUBEE_OK && active);
+        event(MQTT_EVENT_CONNECTED);
+        event(MQTT_EVENT_SUBSCRIBED, 1, "\0", 1);
+        event(MQTT_EVENT_SUBSCRIBED, 2, "\1", 1);
+    };
+    assert(cubee_session_create(&config, &session) == CUBEE_OK);
+    subscribe();
+    assert(cubee_session_ready(session));
+    received.clear();
+    retained.client = active;
+    active->event(active->arg, nullptr, MQTT_EVENT_DATA, &retained);
+    assert(received == body);
+    assert(cubee_session_destroy(session) == CUBEE_OK);
+    assert(cubee_session_create_with_policy(&config, &strict, &session) == CUBEE_OK);
+    subscribe();
+    assert(!cubee_session_ready(session) && service() == CUBEE_REJECTED && !active);
     assert(cubee_session_destroy(session) == CUBEE_OK && created == destroyed);
     puts("PASS: session TLS, generation, fragments, fast ACK, reserved capacity and reconnect replay");
 }

@@ -7,7 +7,23 @@
 #include <string.h>
 #include "mbedtls/base64.h"
 #include "mbedtls/pk.h"
-#include "mbedtls/sha256.h"
+#include "cubee_sha256.h"
+
+// 两代 TLS 库均只允许 P-256 验签公钥，PSA 通过公开属性检查曲线。
+static bool trusted_curve(const mbedtls_pk_context *key)
+{
+#if MBEDTLS_VERSION_MAJOR >= 4
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    bool valid = mbedtls_pk_get_psa_attributes(key, PSA_KEY_USAGE_VERIFY_HASH, &attrs) == 0 &&
+        psa_get_key_type(&attrs) == PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1) &&
+        psa_get_key_bits(&attrs) == 256;
+    psa_reset_key_attributes(&attrs);
+    return valid;
+#else
+    return mbedtls_pk_can_do(key, MBEDTLS_PK_ECDSA) &&
+           mbedtls_pk_ec(*key)->MBEDTLS_PRIVATE(grp).id == MBEDTLS_ECP_DP_SECP256R1;
+#endif
+}
 
 /** @brief 协议 Int 字段必须为 JSON 整数；仅 Long 身份、时间和大小字段兼容十进制字符串。 */
 static bool read_number(const cJSON *object, const char *key, int64_t minimum, int64_t maximum, int64_t *value)
@@ -95,18 +111,18 @@ static cJSON *verify_manifest(const cubee_ota_plan_t *plan, const char *pem,
     cJSON *manifest = NULL; size_t payload_length = 0, signature_length = 0;
     if (payload == NULL) { *message = "OTA 验签内存不足"; goto cleanup; }
     if (mbedtls_pk_parse_public_key(&key, (const unsigned char *)pem, strlen(pem) + 1) != 0 ||
-        !mbedtls_pk_can_do(&key, MBEDTLS_PK_ECDSA) || mbedtls_pk_ec(key)->MBEDTLS_PRIVATE(grp).id != MBEDTLS_ECP_DP_SECP256R1) {
+        !trusted_curve(&key)) {
         *message = "OTA 公钥必须为 SPKI P-256 公钥"; goto cleanup;
     }
     int der_length = mbedtls_pk_write_pubkey_der(&key, der, sizeof(der));
     char key_id[65];
-    if (der_length <= 0 || mbedtls_sha256(der + sizeof(der) - der_length, (size_t)der_length, digest, 0) != 0) goto cleanup;
+    if (der_length <= 0 || !cubee_sha256(der + sizeof(der) - der_length, (size_t)der_length, digest)) goto cleanup;
     hex_digest(digest, key_id);
     if (strcmp(plan->signing_key_id, key_id) != 0) { *message = "OTA signingKeyId 不属于预置信任公钥"; goto cleanup; }
     if (mbedtls_base64_decode(payload, capacity, &payload_length, (const unsigned char *)encoded, capacity) != 0 || payload_length == 0 ||
         mbedtls_base64_decode(signature, sizeof(signature), &signature_length,
                               (const unsigned char *)sig, strlen(sig)) != 0 || signature_length == 0 ||
-        mbedtls_sha256(payload, payload_length, digest, 0) != 0 ||
+        !cubee_sha256(payload, payload_length, digest) ||
         mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, digest, sizeof(digest), signature, signature_length) != 0) goto cleanup;
     manifest = cubee_ota_json_parse((const char *)payload, payload_length);
     if (!cJSON_IsObject(manifest)) { cJSON_Delete(manifest); manifest = NULL; *message = "签名清单 JSON 非法"; }

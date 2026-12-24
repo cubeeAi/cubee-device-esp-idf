@@ -5,6 +5,10 @@ targets:
   - esp32
   - esp32s3
 dependencies:
-  idf: "==5.5.3"
+  idf: ">=5.5.3,<6.2.0"
   cubee_device:
     path: "../cubee_device"
+  espressif/mqtt:
+    version: "^1.1.0"
+    rules:
+      - if: "idf_version >=6.0.0"

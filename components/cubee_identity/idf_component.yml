@@ -5,4 +5,4 @@ targets:
   - esp32
   - esp32s3
 dependencies:
-  idf: "==5.5.3"
+  idf: ">=5.5.3,<6.2.0"
