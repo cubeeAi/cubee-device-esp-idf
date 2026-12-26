@@ -235,12 +235,27 @@ static bool drain_reports(int64_t until_ms)
     return !g_storage_failed;
 }
 
-/** @brief 保存阶段后按预算发送，进度只能递增；发送失败由任务错误路径保留并补报。 */
+/** @brief 阶段只入队一次。会话失效时重发同一信封，禁止旧连接的 PUBACK 确认新票据。 */
 static bool enter_phase(ota_phase_t phase, const char *status, uint32_t progress, int64_t until_ms)
 {
     g_ota->phase = phase;
-    bool saved = queue_report(status, progress, NULL, NULL);
-    return saved && drain_reports(until_ms);
+    if (!queue_report(status, progress, NULL, NULL)) return false;
+
+    // 在途下载只会产生 20 和 40 两个中间检查点。断线后先继续读 HTTPS，
+    // 四格队列还能容纳下载结束的检查点和失败终态。校验前必须按原顺序清空。
+    bool streaming = phase == OTA_DOWNLOADING && progress > 0 && progress < 60;
+    while (!g_storage_failed && now_ms() < until_ms) {
+        uint64_t session = session_id();
+        if (session && drain_reports(until_ms)) return true;
+        if (g_storage_failed || now_ms() >= until_ms) break;
+        if (streaming && g_ota->event_count < OTA_OUTBOX_SIZE - 1) return true;
+
+        // 0%、校验、安装和重启前仍需真实确认。沿用接单时确定的最早截止时间，
+        // 包括断线后快速换代及连续重连，不能为每次恢复重新分配超时预算。
+        process_waiting_requests();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    return false;
 }
 
 /** @brief 标记失败并持久化报告；不发送失败 ACK，避免提前结束平台的回滚状态。 */
@@ -288,13 +303,21 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
     writing = true;
     if (!cubee_sha256_begin(&sha)) goto cleanup;
     uint32_t received = 0, reported_progress = 0;
+    int64_t last_data = now_ms();
     while (time_allowed(plan, until_ms)) {
         process_waiting_requests();
         if (g_storage_failed) goto cleanup;
         int64_t remaining = until_ms - now_ms();
         if (remaining <= 0 || esp_http_client_set_timeout_ms(http, (int)(remaining < 5000 ? remaining : 5000)) != ESP_OK) goto cleanup;
         int bytes = esp_http_client_read(http, (char *)buffer, 4096);
-        if (bytes < 0) goto cleanup;
+        // IDF 的 EAGAIN 仅表示本次等待没有字节。继续使用当前流和摘要，禁止重写已收数据。
+        if (bytes == -ESP_ERR_HTTP_EAGAIN) {
+            if (now_ms() - last_data >= 30000) {
+                *error = "DOWNLOAD_TIMEOUT"; *message = "固件下载连续 30 秒未收到数据"; goto cleanup;
+            }
+            continue;
+        }
+        if (bytes < 0) { *message = "固件 HTTPS 读取失败"; goto cleanup; }
         if (bytes == 0) {
             if (!esp_http_client_is_complete_data_received(http)) goto cleanup;
             break;
@@ -303,15 +326,21 @@ static bool download_image(const cubee_ota_plan_t *plan, const esp_partition_t *
         if (esp_ota_write(handle, buffer, (size_t)bytes) != ESP_OK) { *error = "INSTALL_FAILED"; *message = "非活动槽位写入失败"; goto cleanup; }
         if (!cubee_sha256_update(&sha, buffer, (size_t)bytes)) goto cleanup;
         received += (uint32_t)bytes;
+        last_data = now_ms();
         uint32_t progress = (uint32_t)((uint64_t)received * 60 / plan->file_size);
         if (progress >= reported_progress + 20) {
-            if (!enter_phase(OTA_DOWNLOADING, "DOWNLOADING", progress, until_ms)) goto cleanup;
+            if (!enter_phase(OTA_DOWNLOADING, "DOWNLOADING", progress, until_ms)) {
+                *error = "PROGRESS_DELIVERY_FAILED"; *message = "下载进度未能持久化或送达 Broker"; goto cleanup;
+            }
+            last_data = now_ms();
             reported_progress = progress;
         }
     }
     if (!time_allowed(plan, until_ms)) { *error = "DOWNLOAD_TIMEOUT"; *message = "OTA 下载超过执行预算或截止时间"; goto cleanup; }
     if (received != plan->file_size) { *error = "SIZE_MISMATCH"; *message = "下载未得到完整固件"; goto cleanup; }
-    if (!enter_phase(OTA_VERIFYING, "VERIFYING", 70, until_ms)) goto cleanup;
+    if (!enter_phase(OTA_VERIFYING, "VERIFYING", 70, until_ms)) {
+        *error = "PROGRESS_DELIVERY_FAILED"; *message = "校验进度未能持久化或送达 Broker"; goto cleanup;
+    }
     unsigned char digest[32]; char actual_sha[65];
     if (!cubee_sha256_finish(&sha, digest)) goto cleanup;
     for (size_t i = 0; i < 32; ++i) snprintf(actual_sha + i * 2, 3, "%02x", digest[i]);
@@ -379,9 +408,17 @@ static void execute_install(void)
         if (!g_storage_failed) fail_execution(error, message);
         goto cleanup;
     }
-    if (!time_allowed(plan, until_ms) || !enter_phase(OTA_INSTALLING, "INSTALLING", 80, until_ms) ||
-        !enter_phase(OTA_REBOOTING, "REBOOTING", 90, until_ms) || !time_allowed(plan, until_ms)) {
-        fail_execution("INSTALL_TIMEOUT", "激活前执行预算已耗尽或进度无法送达"); goto cleanup;
+    if (!time_allowed(plan, until_ms)) {
+        fail_execution("INSTALL_TIMEOUT", "激活前执行预算已耗尽"); goto cleanup;
+    }
+    // 已完成镜像校验。此时尚未切换启动槽，不能把进度确认失败归为镜像安装失败。
+    if (!enter_phase(OTA_INSTALLING, "INSTALLING", 80, until_ms) ||
+        !enter_phase(OTA_REBOOTING, "REBOOTING", 90, until_ms)) {
+        if (!g_storage_failed) fail_execution("PROGRESS_DELIVERY_FAILED", "激活前进度未能送达 Broker");
+        goto cleanup;
+    }
+    if (!time_allowed(plan, until_ms)) {
+        fail_execution("INSTALL_TIMEOUT", "激活前执行预算已耗尽"); goto cleanup;
     }
     // 先关闭入口，再答复已经成功交接的所有请求，避免检查空队列与重启之间漏单。
     // 此后 submit 立即返回 false，产品按专项路由的约定回复 BUSY。

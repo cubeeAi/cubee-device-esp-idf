@@ -24,6 +24,15 @@ static size_t stored_bytes;
 static bool record_exists, commit_failure, connected = true, corrupt_body;
 static unsigned commits, publish_count, write_count, activate_count, restart_count, valid_count, snapshot_count;
 static int http_status = 200, active_slot, boot_slot;
+static int read_timeouts, reconnect_ticks;
+static bool drop_progress;
+// 注入“已发出但未确认”的断线，分别覆盖掉线等待和快速换代两种时序。
+static uint64_t generation_id = 12;
+static const char *interrupt_at;
+static int remaining_drops, offline_ticks;
+static bool disconnect_on_receive;
+static unsigned first_send;
+static uint32_t interrupted_ticket;
 static int64_t monotonic_ms, utc_seconds_test = 1790992801;
 static esp_partition_t partitions[2] = {{"ota_0", 0x20000, 0x1f0000}, {"ota_1", 0x210000, 0x1f0000}};
 static esp_ota_img_states_t image_states[2];
@@ -108,6 +117,15 @@ int xQueueReceive(QueueHandle_t q, void *value, unsigned timeout)
         worker_entry = ota_worker;
         longjmp(idle, 1);
     }
+    if (q == g_publish_acks && disconnect_on_receive) {
+        // 模拟旧会话的消息在途时掉线，第一次重连可能发生在下一次轮询之前。
+        disconnect_on_receive = false;
+        ++generation_id;
+        connected = offline_ticks == 0;
+        reconnect_ticks = offline_ticks;
+        monotonic_ms += timeout;
+        return 0;
+    }
     if (!q->count) { monotonic_ms += timeout; return 0; }
     memcpy(value, q->items, q->size);
     memmove(q->items, q->items + q->size, q->size * --q->count);
@@ -120,6 +138,7 @@ void vTaskDelay(unsigned ticks)
 {
     if (running_worker && !connected) longjmp(idle, 1);
     monotonic_ms += ticks;
+    if (reconnect_ticks && !--reconnect_ticks) connected = true;
 }
 /** @brief 返回设备实际运行的槽位。 */
 const esp_partition_t *esp_ota_get_running_partition(void) { return &partitions[active_slot]; }
@@ -176,7 +195,13 @@ int esp_http_client_get_status_code(esp_http_client_handle_t client) { (void)cli
 /** @brief 断言每次网络读取都有有限的剩余预算。 */
 int esp_http_client_set_timeout_ms(esp_http_client_handle_t client, int timeout) { (void)client; assert(timeout > 0 && timeout <= 5000); return ESP_OK; }
 /** @brief 返回测试固件字节，允许注入摘要损坏。 */
-int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int length) { unsigned count = 100000 - client->offset; if (count > (unsigned)length) count = (unsigned)length; memset(buffer, corrupt_body ? 'C' : http_body, count); client->offset += count; return (int)count; }
+int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int length) {
+    if (read_timeouts && client->offset >= 4096) {
+        --read_timeouts;
+        monotonic_ms += 5000;
+        return -ESP_ERR_HTTP_EAGAIN;
+    }
+    unsigned count = 100000 - client->offset; if (count > (unsigned)length) count = (unsigned)length; memset(buffer, corrupt_body ? 'C' : http_body, count); client->offset += count; return (int)count; }
 /** @brief 只有全部原始字节读取后才认为 HTTP 完成。 */
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t client) { return client->offset == 100000; }
 /** @brief 关闭模拟连接。 */
@@ -188,7 +213,7 @@ static bool deny, stale, unhealthy;
 int64_t esp_timer_get_time(void) { return monotonic_ms * 1000; }
 void esp_fill_random(void *dest, size_t size) { memset(dest, 42, size); }
 static int64_t clock_ms(void *ctx) { (void)ctx; return utc_seconds_test * 1000; }
-static uint64_t session(void *ctx) { (void)ctx; return connected ? 12 : 0; }
+static uint64_t session(void *ctx) { (void)ctx; return connected ? generation_id : 0; }
 static bool acquire(void *ctx) { (void)ctx; return !deny; }
 static void release(void *ctx) { (void)ctx; }
 static bool self_test(void *ctx) { (void)ctx; return !unhealthy; }
@@ -196,10 +221,29 @@ static bool self_test(void *ctx) { (void)ctx; return !unhealthy; }
 static bool enqueue(void *ctx, uint64_t generation, cubee_ota_kind_t kind, const char *text, uint32_t ticket)
 {
     (void)ctx;
+    if (drop_progress && kind == CUBEE_OTA_EVENT && strstr(text, "\"progress\":2")) {
+        connected = drop_progress = false;
+        reconnect_ticks = 5;
+        return false;
+    }
     if (!connected) return false;
-    assert(generation == 12 && publish_count < 128 && strlen(text) < OTA_EVENT_BYTES);
+    assert(generation == generation_id && publish_count < 128 && strlen(text) < OTA_EVENT_BYTES);
     strcpy(messages[publish_count], text);
     message_events[publish_count++] = kind == CUBEE_OTA_EVENT;
+    if (kind == CUBEE_OTA_EVENT && interrupt_at && strstr(text, interrupt_at)) {
+        if (!interrupted_ticket) first_send = publish_count - 1;
+        else {
+            // 重发必须复用原始序号和内容，仅 MQTT 确认票据重新分配。
+            assert(!strcmp(messages[first_send], text) && interrupted_ticket != ticket);
+            cubee_ota_puback(generation - 1, interrupted_ticket);
+        }
+        interrupted_ticket = ticket;
+        if (remaining_drops > 0) {
+            --remaining_drops;
+            disconnect_on_receive = true;
+            return true;
+        }
+    }
     if (kind == CUBEE_OTA_VERSION) {
         ++snapshot_count;
         version_ticket = ticket;
@@ -246,6 +290,9 @@ static void reboot_ram(void)
 static void reset_case(void)
 {
     record_reads = fail_commit_at = fail_allocation = 0;
+    generation_id = 12; interrupt_at = NULL; interrupted_ticket = 0;
+    remaining_drops = offline_ticks = reconnect_ticks = 0;
+    disconnect_on_receive = false;
     stored_bytes = sizeof(stored_record);
     hold_version = false;
     during_write = during_reboot = NULL;
@@ -304,9 +351,55 @@ static void test_rollback(const char *command)
     assert(g_ota->event_seq == before_seq + 2 && g_ota->progress == 90); expect_terminal("ROLLED_BACK");
     puts("PASS: actual old-slot rollback and monotonic recovery reports");
 }
+/** @brief 重放两次实机失败，验证进度确认跨连接恢复且不会再次写入已下载镜像。 */
+static void test_phase_reconnect(const char *command)
+{
+    reset_case(); receive_command(command, strlen(command)); execute_install();
+    unsigned writes = write_count, events = stored_record.event_seq;
+    assert(writes && activate_count == 1);
+    const char *checkpoints[] = {"\"progress\":0", "\"progress\":2", "\"progress\":4",
+                                 "VERIFYING", "INSTALLING", "REBOOTING"};
+    for (unsigned i = 0; i < sizeof(checkpoints) / sizeof(checkpoints[0]); ++i) {
+        reset_case();
+        interrupt_at = checkpoints[i];
+        // 超过原来的 30 秒恢复窗口。安装阶段单独验证快速重连后连续两次换代。
+        remaining_drops = i == 4 ? 2 : 1;
+        offline_ticks = i == 4 ? 0 : 225;
+        receive_command(command, strlen(command)); execute_install();
+        assert(interrupted_ticket && !remaining_drops && connected);
+        assert(generation_id == (i == 4 ? 14 : 13));
+        assert(write_count == writes && activate_count == 1 && restart_count == 1);
+        assert(stored_record.event_seq == events && stored_record.event_count == 0);
+        assert(!strcmp(messages[first_send], messages[first_send + 1]));
+    }
+
+    // 失联一直持续到执行预算耗尽，未确认的重启进度必须排在失败终态之前。
+    reset_case(); interrupt_at = "REBOOTING"; remaining_drops = 1; offline_ticks = 10000;
+    receive_command(command, strlen(command));
+    int64_t budget_ms = (g_ota->expires_at - utc_seconds_test) * 1000;
+    execute_install();
+    assert(!connected && !activate_count && !restart_count && boot_slot == active_slot);
+    assert(monotonic_ms >= budget_ms && monotonic_ms < budget_ms + 200);
+    assert(stored_record.event_count == 2 && strstr(stored_record.events[0], "REBOOTING"));
+    assert(strstr(stored_record.events[1], "PROGRESS_DELIVERY_FAILED"));
+    // 下载中离线允许继续读流，超时后仍需留出一格持久化失败终态。
+    reset_case(); interrupt_at = "\"progress\":2"; remaining_drops = 1; offline_ticks = 10000;
+    receive_command(command, strlen(command)); execute_install();
+    assert(write_count == writes && !activate_count && !restart_count);
+    assert(stored_record.event_count == OTA_OUTBOX_SIZE);
+    assert(strstr(stored_record.events[OTA_OUTBOX_SIZE - 1], "PROGRESS_DELIVERY_FAILED"));
+    puts("PASS: OTA progress survives reconnect, preserves identity and never activates without confirmation");
+}
 /** @brief 摘要不符、URL 失效和上下文写入失败均不得激活目标固件。 */
 static void test_failures(const char *command)
 {
+    // 收到首包后短暂超时、进度发布时断线，恢复后只能激活一次；持续超时不能激活。
+    reset_case(); read_timeouts = 2; drop_progress = true;
+    receive_command(command, strlen(command)); execute_install();
+    assert(!read_timeouts && !drop_progress && connected && activate_count == 1 && restart_count == 1);
+    reset_case(); read_timeouts = 7; receive_command(command, strlen(command)); execute_install();
+    assert(!activate_count && read_timeouts == 1 && strstr(g_ota->terminal_event, "DOWNLOAD_TIMEOUT"));
+    read_timeouts = 0;
     reset_case(); corrupt_body = true; receive_command(command, strlen(command)); execute_install();
     assert(activate_count == 0 && restart_count == 0 && active_slot == 0); expect_terminal("FAILED"); assert(strstr(g_ota->terminal_event, "SHA256_MISMATCH"));
     reset_case(); http_status = 403; receive_command(command, strlen(command)); execute_install();
@@ -796,7 +889,7 @@ int main(int argc, char **argv)
     test_worker_requests(command);
     test_version_does_not_block(command);
     test_adapter(command);
-    test_upgrade_and_recovery(command); test_rollback(command); test_failures(command); test_interruption_and_outbox(command);
+    test_upgrade_and_recovery(command); test_rollback(command); test_phase_reconnect(command); test_failures(command); test_interruption_and_outbox(command);
     test_redelivery_and_budget(command); test_boot_failure(command);
     free(command);
     command = load_command(argv[1], "string-longs.json"); test_upgrade_and_recovery(command);
@@ -805,5 +898,5 @@ int main(int argc, char **argv)
     test_downgrade_and_recovery(downgrade); test_downgrade_failures(downgrade);
     command = load_command(argv[1], "downgrade-license.json"); test_downgrade_rejection(command); free(command);
     command = load_command(argv[1], "upgrade-both-operations.json"); test_ab_cycles(command, downgrade);
-    free(command); free(downgrade); puts("19 OTA runtime integration groups passed"); return 0;
+    free(command); free(downgrade); puts("20 OTA runtime integration groups passed"); return 0;
 }
