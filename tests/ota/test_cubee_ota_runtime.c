@@ -894,9 +894,17 @@ int main(int argc, char **argv)
     free(command);
     command = load_command(argv[1], "string-longs.json"); test_upgrade_and_recovery(command);
     free(command);
+    // 非手动任务同样经过收单、去重、验签、安装和启动确认，防止只放开预检却无法执行。
+    const char *modes[] = {"mode-silent.json", "mode-scheduled.json", "mode-gray.json", "mode-forced.json"};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        command = load_command(argv[1], modes[i]);
+        test_upgrade_and_recovery(command);
+        free(command);
+    }
+    puts("PASS: SILENT, SCHEDULED, GRAY and FORCED reach confirmed boot");
     char *downgrade = load_command(argv[1], "downgrade.json");
     test_downgrade_and_recovery(downgrade); test_downgrade_failures(downgrade);
     command = load_command(argv[1], "downgrade-license.json"); test_downgrade_rejection(command); free(command);
     command = load_command(argv[1], "upgrade-both-operations.json"); test_ab_cycles(command, downgrade);
-    free(command); free(downgrade); puts("20 OTA runtime integration groups passed"); return 0;
+    free(command); free(downgrade); puts("24 OTA runtime integration groups passed"); return 0;
 }

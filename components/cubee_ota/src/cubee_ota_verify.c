@@ -171,6 +171,14 @@ static bool check_manifest(const cubee_ota_config_t *config, const cJSON *manife
     return true;
 }
 
+/** @brief 平台负责窗口、审批与灰度批次，设备只接受已定义的触发模式。 */
+static bool supported_trigger(const cJSON *policy)
+{
+    return text_equals(policy, "triggerMode", "MANUAL") || text_equals(policy, "triggerMode", "SILENT") ||
+           text_equals(policy, "triggerMode", "FORCED") || text_equals(policy, "triggerMode", "SCHEDULED") ||
+           text_equals(policy, "triggerMode", "GRAY");
+}
+
 // 工作任务完成严格解析和临时扩展清理后直接借用该树，避免预检时重复复制整份命令。
 bool cubee_ota_verify_parsed(const cJSON *root, const cubee_ota_config_t *config,
                                    const char *current_version, const char *current_sha256, int64_t now_seconds,
@@ -193,9 +201,12 @@ bool cubee_ota_verify_parsed(const cJSON *root, const cubee_ota_config_t *config
         !cubee_ota_json_integer(payload, "deviceTaskId", 1, INT64_MAX, &plan->device_task_id) ||
         !read_number(payload, "attempt", 1, INT32_MAX, &number)) goto cleanup;
     plan->attempt = (uint32_t)number;
-    if (!cJSON_IsArray(modules) || cJSON_GetArraySize(modules) != 1 || !text_equals(policy, "triggerMode", "MANUAL") ||
+    if (!supported_trigger(policy)) {
+        *code = "UNSUPPORTED"; *message = "不支持该 OTA 触发模式"; goto cleanup;
+    }
+    if (!cJSON_IsArray(modules) || cJSON_GetArraySize(modules) != 1 ||
         !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(policy, "rebootAfterInstall"))) {
-        *code = "UNSUPPORTED"; *message = "仅支持安装后重启的 MANUAL 单模块安装"; goto cleanup;
+        *code = "UNSUPPORTED"; *message = "仅支持安装后重启的单模块任务"; goto cleanup;
     }
     const cJSON *module = cJSON_GetArrayItem(modules, 0);
     if (!text_equals(module, "moduleCode", "MAIN") || !text_equals(module, "artifactType", "FIRMWARE") ||
@@ -241,6 +252,9 @@ bool cubee_ota_verify_parsed(const cJSON *root, const cubee_ota_config_t *config
     const cJSON *rollback = cJSON_GetObjectItemCaseSensitive(policy, "allowRollback");
     if (!cJSON_IsBool(rollback) || !read_number(policy, "timeoutSeconds", 30, 3600, &number) ||
         !parse_deadline(cJSON_GetObjectItemCaseSensitive(policy, "deadline"), &plan->deadline)) goto cleanup;
+    if (text_equals(policy, "triggerMode", "FORCED") && plan->deadline == 0) {
+        *message = "强制升级必须指定截止时间"; goto cleanup;
+    }
     plan->allow_rollback = cJSON_IsTrue(rollback); plan->timeout_seconds = (uint32_t)number;
     if (!plan->allow_rollback) {
         *code = "UNSUPPORTED"; *message = "首期主固件升级要求允许启动失败恢复"; goto cleanup;

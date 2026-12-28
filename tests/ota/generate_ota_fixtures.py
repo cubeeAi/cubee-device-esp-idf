@@ -53,6 +53,16 @@ def main():
         current["payload"]["modules"][0].update(module_changes)
         (output / f"{name}.json").write_text(json.dumps(current, separators=(",", ":")), encoding="utf-8")
         if name == "valid":
+            # 五种模式共用同一份已签名清单，只有强制任务必须携带截止时间。
+            for case, mode, deadline in [
+                ("silent", "SILENT", None), ("scheduled", "SCHEDULED", None), ("gray", "GRAY", None),
+                ("forced", "FORCED", "2030-01-01T00:00:00.123Z"),
+                ("expired", "FORCED", "2025-01-01T00:00:00Z"), ("no-deadline", "FORCED", None),
+                ("unknown", "OTHER", None), ("wrong-type", 1, None),
+            ]:
+                sample = json.loads(json.dumps(current))
+                sample["payload"]["policy"].update(triggerMode=mode, deadline=deadline)
+                (output / f"mode-{case}.json").write_text(json.dumps(sample), encoding="utf-8")
             invalid = json.loads(json.dumps(current))
             invalid["payload"]["modules"][0]["signature"] = base64.b64encode(bytes(72)).decode()
             (output / "signature.json").write_text(json.dumps(invalid), encoding="utf-8")

@@ -52,6 +52,14 @@ int main(int argc, char **argv)
     char *target_sha = read_file(argv[1], "target.sha");
     /** @brief 每个拒绝场景明确检查错误分类，防止不支持降级时掩盖签名或许可问题。 */
     const struct { const char *file; const char *from_version; bool accepted; const char *code; } directional_cases[] = {
+        {"mode-silent.json", "1.2.0", true, "ACCEPTED"},
+        {"mode-scheduled.json", "1.2.0", true, "ACCEPTED"},
+        {"mode-gray.json", "1.2.0", true, "ACCEPTED"},
+        {"mode-forced.json", "1.2.0", true, "ACCEPTED"},
+        {"mode-expired.json", "1.2.0", false, "SAFETY_LIMIT"},
+        {"mode-no-deadline.json", "1.2.0", false, "BAD_PAYLOAD"},
+        {"mode-unknown.json", "1.2.0", false, "UNSUPPORTED"},
+        {"mode-wrong-type.json", "1.2.0", false, "UNSUPPORTED"},
         {"upgrade-both-operations.json", "1.2.0", true, "ACCEPTED"},
         {"downgrade.json", "1.2.1", true, "ACCEPTED"},
         {"downgrade-license.json", "1.2.1", false, "SAFETY_LIMIT"},
