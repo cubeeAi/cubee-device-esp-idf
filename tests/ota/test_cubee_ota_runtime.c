@@ -230,7 +230,8 @@ static bool enqueue(void *ctx, uint64_t generation, cubee_ota_kind_t kind, const
     assert(generation == generation_id && publish_count < 128 && strlen(text) < OTA_EVENT_BYTES);
     strcpy(messages[publish_count], text);
     message_events[publish_count++] = kind == CUBEE_OTA_EVENT;
-    if (kind == CUBEE_OTA_EVENT && interrupt_at && strstr(text, interrupt_at)) {
+    // 分别模拟首个 DONE 和进度的 PUBACK 丢失，检查新会话只接受自己的票据。
+    if ((kind == CUBEE_OTA_EVENT || kind == CUBEE_OTA_ACK) && interrupt_at && strstr(text, interrupt_at)) {
         if (!interrupted_ticket) first_send = publish_count - 1;
         else {
             // 重发必须复用原始序号和内容，仅 MQTT 确认票据重新分配。
@@ -329,9 +330,17 @@ static void expect_terminal(const char *status)
 static void test_upgrade_and_recovery(const char *command)
 {
     reset_case(); receive_command(command, strlen(command)); assert(g_ota_busy && commits > 0 && write_count == 0);
+    assert(strstr(messages[0], "\"code\":\"ACCEPTED\""));
     char accepted[512]; strcpy(accepted, messages[0]);
     ++utc_seconds_test; receive_command(command, strlen(command)); assert(strcmp(accepted, messages[1]) == 0);
     execute_install(); assert(activate_count == 1 && restart_count == 1 && boot_slot == 1 && g_ota->phase == OTA_REBOOTING && g_ota->terminal_event[0] == '\0');
+    // 普通指令结束先于第一条下载进度，此时还不能把镜像判为升级成功。
+    cJSON *done = cJSON_Parse(messages[2]);
+    assert(done && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(done, "ok")));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(done, "code")->valuestring, "DONE"));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(done, "reqId")->valuestring, g_ota->req_id));
+    cJSON_Delete(done);
+    assert(!strcmp(messages[2], stored_record.accepted_ack) && message_events[3] && strstr(messages[3], "DOWNLOADING"));
     uint32_t before_seq = g_ota->event_seq;
     active_slot = 1; image_states[1] = ESP_OTA_IMG_PENDING_VERIFY; reboot_ram();
     assert(strcmp(g_recovery_status, "SUCCESS") == 0 && valid_count == 1 && !cubee_ota_version_report_ready());
@@ -339,7 +348,8 @@ static void test_upgrade_and_recovery(const char *command)
     assert(g_ota->event_seq > before_seq && g_ota->progress == 100); expect_terminal("SUCCESS");
     unsigned previous_writes = write_count; utc_seconds_test += 1000;
     receive_command(command, strlen(command)); assert(write_count == previous_writes && stored_record.phase == OTA_TERMINAL);
-    puts("PASS: saved acceptance, deduplication, installation and boot confirmation");
+    assert(!strcmp(messages[publish_count - 1], messages[2]));
+    puts("PASS: saved acceptance, command completion, deduplication, installation and boot confirmation");
 }
 /** @brief 验证 bootloader 回退后报告真实旧版本，序号和进度跨重启不倒退。 */
 static void test_rollback(const char *command)
@@ -370,7 +380,9 @@ static void test_phase_reconnect(const char *command)
         assert(generation_id == (i == 4 ? 14 : 13));
         assert(write_count == writes && activate_count == 1 && restart_count == 1);
         assert(stored_record.event_seq == events && stored_record.event_count == 0);
-        assert(!strcmp(messages[first_send], messages[first_send + 1]));
+        // 0% 与 DONE 共用检查点，首条进度重发前也会补发同一条 DONE。
+        if (i == 0) assert(!strcmp(messages[first_send - 1], messages[first_send + 1]));
+        assert(!strcmp(messages[first_send], messages[first_send + (i == 0 ? 2 : 1)]));
     }
 
     // 失联一直持续到执行预算耗尽，未确认的重启进度必须排在失败终态之前。
@@ -660,6 +672,14 @@ static void test_worker_requests(const char *command)
     run_worker();
     assert(activate_count == 1 && restart_count == 1 && !strcmp(stored_record.req_id, "second"));
     assert(strstr(messages[2], "ACCEPTED") && strstr(messages[2], "second"));
+    assert(strstr(messages[3], "DONE") && strstr(messages[3], "second"));
+    // 同一执行在下载中换绑新 reqId，重放已进入升级的结果，不能退回排队状态。
+    reset_case();
+    during_write = delivery;
+    assert(cubee_ota_submit(command, strlen(command)));
+    run_worker();
+    assert(restart_count == 1 && activate_count == 1 && !during_write);
+    assert(strstr(stored_record.accepted_ack, "DONE") && strstr(stored_record.accepted_ack, "second"));
     cJSON_free(delivery);
 
     cJSON_DeleteItemFromObjectCaseSensitive(payload, "deviceTaskId");
@@ -674,12 +694,13 @@ static void test_worker_requests(const char *command)
         assert(cubee_ota_submit(queued, strlen(queued)));
         during_write = late ? other : command;
         run_worker();
-        int accepts = 0, conflicts = 0;
+        int accepts = 0, dones = 0, conflicts = 0;
         for (unsigned i = 0; i < publish_count; ++i) {
             if (strstr(messages[i], "ACCEPTED")) ++accepts;
+            if (strstr(messages[i], "DONE")) ++dones;
             if (strstr(messages[i], "second") && strstr(messages[i], "BUSY")) ++conflicts;
         }
-        assert(restart_count == 1 && activate_count == 1 && accepts == 2 && conflicts == 1);
+        assert(restart_count == 1 && activate_count == 1 && accepts == 1 + late && dones == 2 - late && conflicts == 1);
         assert(!g_requests->count && !during_write);
     }
     reset_case();
@@ -735,7 +756,7 @@ static void test_storage_budget(const char *command)
     run_worker();
     assert(stored_record.phase == OTA_TERMINAL && !stored_record.event_count);
     assert(stored_record.event_seq == 7 && cubee_ota_version_report_ready());
-    assert(publish_count == 9 && strstr(messages[7], "SUCCESS") && strstr(messages[8], "versionInfo"));
+    assert(publish_count == 10 && strstr(messages[8], "SUCCESS") && strstr(messages[9], "versionInfo"));
     assert(sizeof(stored_record) == 20032 && commits <= 10);
     assert(sizeof(cubee_ota_plan_t) <= 3072);
     printf("PASS: storage %u commits, %zu NVS bytes, %zu plan bytes\n",
@@ -772,6 +793,7 @@ static void test_checkpoint_power_cut(const char *command)
         assert(g_storage_failed && cubee_ota_busy() && commits == step);
         assert(!activate_count && !restart_count && !boot_slot);
         if (step == 1) assert(!write_count && !strstr(messages[0], "ACCEPTED"));
+        if (step == 2) assert(!write_count && publish_count == 1 && strstr(messages[0], "ACCEPTED"));
         unsigned writes = write_count;
         reboot_ram();
         run_worker();
@@ -877,10 +899,49 @@ static void test_bad_record(const char *command)
     puts("PASS: corrupt legacy record preserved and low memory does not overwrite recovery");
 }
 
+/** @brief 故障发生在进入升级的边界。只有完成首个检查点才允许 DONE，不能提前写应用槽。 */
+static void test_command_completion(const char *command)
+{
+    reset_case();
+    receive_command(command, strlen(command));
+    interrupt_at = "\"code\":\"DONE\"";
+    remaining_drops = 1;
+    offline_ticks = 5;
+    execute_install();
+    assert(first_send == 1 && interrupted_ticket && generation_id == 13);
+    assert(!strcmp(messages[1], messages[2]) && strstr(messages[3], "DOWNLOADING"));
+    assert(activate_count == 1 && restart_count == 1);
+
+    // 确认一直不到时耗尽原预算，升级以独立的失败事件结束，不允许擦写。
+    reset_case();
+    receive_command(command, strlen(command));
+    interrupt_at = "\"code\":\"DONE\"";
+    remaining_drops = 1;
+    offline_ticks = 10000;
+    execute_install();
+    assert(interrupted_ticket && !write_count && !activate_count && !restart_count);
+    expect_terminal("FAILED");
+
+    // 断电发生在进度落盘后、DONE 发出前。恢复只补回执、进度和中断结果，不重做升级。
+    reset_case();
+    receive_command(command, strlen(command));
+    assert(wait_published(g_acceptance, monotonic_ms + 1000));
+    g_ota->phase = OTA_DOWNLOADING;
+    assert(queue_report("DOWNLOADING", 0, NULL, NULL));
+    assert(commits == 2 && publish_count == 1 && strstr(stored_record.accepted_ack, "DONE"));
+    reboot_ram();
+    run_worker();
+    assert(!strcmp(messages[1], stored_record.accepted_ack) && strstr(messages[2], "DOWNLOADING"));
+    assert(strstr(messages[3], "INTERRUPTED") && strstr(messages[4], "versionInfo"));
+    assert(!write_count && !activate_count && !restart_count);
+    puts("PASS: command DONE reconnect, deadline and power-cut recovery");
+}
+
 /** @brief 运行实际 OTA、验签与摘要代码的集成回归，替身仅覆盖 SDK 和网络。 */
 int main(int argc, char **argv)
 {
     assert(argc == 2); char *command = load_command(argv[1], "valid.json");
+    test_command_completion(command);
     test_storage_budget(command);
     test_checkpoint_power_cut(command);
     test_idle_record(command);
@@ -906,5 +967,5 @@ int main(int argc, char **argv)
     test_downgrade_and_recovery(downgrade); test_downgrade_failures(downgrade);
     command = load_command(argv[1], "downgrade-license.json"); test_downgrade_rejection(command); free(command);
     command = load_command(argv[1], "upgrade-both-operations.json"); test_ab_cycles(command, downgrade);
-    free(command); free(downgrade); puts("24 OTA runtime integration groups passed"); return 0;
+    free(command); free(downgrade); puts("25 OTA runtime integration groups passed"); return 0;
 }

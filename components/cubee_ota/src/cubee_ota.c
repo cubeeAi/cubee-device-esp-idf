@@ -57,6 +57,7 @@ typedef struct {
     char source_slot[20];
     char target_slot[20];
     char command[CUBEE_OTA_COMMAND_BYTES + 1];
+    // 格式 1 沿用同一槽，排队时存 ACCEPTED，进入下载后存可重放的 DONE。
     char accepted_ack[OTA_ACK_BYTES];
     char terminal_event[OTA_EVENT_BYTES];
     char events[OTA_OUTBOX_SIZE][OTA_EVENT_BYTES];
@@ -153,6 +154,8 @@ static bool report_time(char output[21])
     return gmtime_r(&now, &utc) != NULL && strftime(output, 21, "%Y-%m-%dT%H:%M:%SZ", &utc) != 0;
 }
 
+static bool prepare_command_ack(const char *req_id, bool entered);
+
 /** @brief 将任务身份、阶段和错误生成稳定信封；原始 64 位整数不经浮点序列化。只在 OTA 任务执行。 */
 static bool queue_report(const char *status, uint32_t progress, const char *error, const char *message)
 {
@@ -185,7 +188,13 @@ static bool queue_report(const char *status, uint32_t progress, const char *erro
         (error ? cJSON_AddStringToObject(module, "errorCode", error) : cJSON_AddNullToObject(module, "errorCode")) &&
         (message ? cJSON_AddStringToObject(module, "errorMessage", message) : cJSON_AddNullToObject(module, "errorMessage"));
     char *serialized = valid ? cJSON_PrintUnformatted(root) : NULL;
+    // 构造回执前释放进度的 JSON 树，避免两份对象同时驻留在设备堆中。
+    if (module && !modules) cJSON_Delete(module);
+    cJSON_Delete(root);
     valid = serialized && strlen(serialized) < OTA_EVENT_BYTES;
+    // 复用首条下载进度的 NVS 提交。写入失败时既不发送 DONE，也不擦写应用槽。
+    if (valid && g_ota->phase == OTA_DOWNLOADING && progress == 0)
+        valid = prepare_command_ack(g_ota->req_id, true);
     if (valid) {
         memcpy(g_ota->events[g_ota->event_count], serialized, strlen(serialized) + 1);
         ++g_ota->event_count; ++g_ota->event_seq; g_ota->progress = progress;
@@ -193,8 +202,7 @@ static bool queue_report(const char *status, uint32_t progress, const char *erro
             memcpy(g_ota->terminal_event, serialized, strlen(serialized) + 1);
         valid = save_record();
     }
-    if (module && !modules) cJSON_Delete(module);
-    cJSON_free(serialized); cJSON_Delete(root); return valid;
+    cJSON_free(serialized); return valid;
 }
 
 /** @brief 等待指定发布的 Broker PUBACK，断线或超时返回 false，不把 PUBACK 当成业务提交。 */
@@ -221,6 +229,12 @@ static bool drain_reports(int64_t until_ms)
 {
     // 单写者可以直接借用队首，publish 返回前已复制。确认后才移动后续事件。
     while (g_ota && g_ota->event_count) {
+        // 首个下载检查点先关闭普通指令，再交付进度。两者之间断线或掉电，
+        // 按原 reqId 重放相同回执，升级成败始终由终态事件和真实版本决定。
+        if (g_ota->phase == OTA_DOWNLOADING && g_ota->progress == 0) {
+            if (g_storage_failed || now_ms() >= until_ms ||
+                !wait_published(publish(g_ota->accepted_ack, CUBEE_OTA_ACK, true), until_ms)) return false;
+        }
         if (g_storage_failed || now_ms() >= until_ms ||
             !wait_published(publish(g_ota->events[0], CUBEE_OTA_EVENT, true), until_ms)) return false;
         --g_ota->event_count;
@@ -445,7 +459,7 @@ cleanup:
 
 static void receive_command(const char *command, size_t length);
 
-// 在升级任务的安全边界处理最多一轮队列。相同合同复用接单结果，
+// 在升级任务的安全边界处理最多一轮队列。相同合同复用指令回执，
 // 冲突任务在切换分区之前明确拒绝，不启动第二个下载或扩大原执行预算。
 static void process_waiting_requests(void)
 {
@@ -731,13 +745,14 @@ static void send_ack(const char *req_id, bool ok, const char *code, const char *
     cJSON_free(text); cJSON_Delete(root);
 }
 
-/** @brief 使用 JSON 编码保存稳定接单回执，任意合法 reqId 不会造成引号注入。只在 OTA 任务执行。 */
-static bool save_accepted_ack(const char *req_id)
+/** @brief 生成稳定的指令回执，随下一次记录提交。DONE 仅确认已进入升级流程。 */
+static bool prepare_command_ack(const char *req_id, bool entered)
 {
+    const char *message = entered ? "OTA 升级流程已启动" : "OTA 任务已保存";
     cJSON *ack = cJSON_CreateObject();
     bool valid = ack && cJSON_AddNumberToObject(ack, "schemaVersion", 1) && cJSON_AddStringToObject(ack, "reqId", req_id) &&
-        cJSON_AddBoolToObject(ack, "ok", true) && cJSON_AddStringToObject(ack, "code", "ACCEPTED") &&
-        cJSON_AddStringToObject(ack, "message", "OTA 任务已保存") && cJSON_AddNumberToObject(ack, "ts", (double)utc_seconds()) &&
+        cJSON_AddBoolToObject(ack, "ok", true) && cJSON_AddStringToObject(ack, "code", entered ? "DONE" : "ACCEPTED") &&
+        cJSON_AddStringToObject(ack, "message", message) && cJSON_AddNumberToObject(ack, "ts", (double)utc_seconds()) &&
         cJSON_AddNumberToObject(ack, "timestamp", (double)utc_ms()) &&
         cJSON_AddNumberToObject(ack, "seq", (double)now_ms());
     char *text = valid ? cJSON_PrintUnformatted(ack) : NULL;
@@ -780,7 +795,7 @@ static void admit(const char *command, size_t length, cJSON *root)
     cubee_ota_plan_t *plan = identical ? NULL : malloc(sizeof(*plan));
     if (!identical && !plan) { send_ack(req_id, false, "SAFETY_LIMIT", "OTA 预检内存不足"); return; }
     const char *code, *message;
-    // 已持久化的相同执行合同直接重放接受结果；截止时间已过也不能用失败 ACK 终结原任务。
+    // 已持久化的相同执行合同直接重放最近的指令回执；截止时间已过也不能用失败 ACK 终结原任务。
     if (!identical && !cubee_ota_verify_parsed(root, &g_config, g_version.version, g_version.sha256,
                                        utc_seconds(), plan, &code, &message)) {
         send_ack(req_id, false, code, message); goto cleanup;
@@ -826,7 +841,9 @@ static void admit(const char *command, size_t length, cJSON *root)
         memset(g_ota->command, 0, sizeof(g_ota->command));
         memcpy(g_ota->command, command, length);
     }
-    bool saved = unchanged || ((!new_request || save_accepted_ack(req_id)) && save_record());
+    // 换绑 reqId 时保持原指令阶段。只有终态而无此前进度，表示任务在进入下载前已中断。
+    bool entered = g_ota->event_seq > (g_ota->phase == OTA_TERMINAL ? 1u : 0u);
+    bool saved = unchanged || ((!new_request || prepare_command_ack(req_id, entered)) && save_record());
     if (!saved) g_storage_failed = true;
     bool replay_terminal = identical && g_ota->phase == OTA_TERMINAL;
     const char *ack = g_ota->accepted_ack;
