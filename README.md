@@ -78,6 +78,14 @@ dependencies:
 
 [选配组件指南](docs/optional.md)说明分区、配置与初始化要求。[组合示例](examples/optional/main/main.c)展示升级命令与 Wi-Fi 配网的接入方式。
 
+### ESP32-S3 可选媒体组件
+
+开发分支提供板级驱动、PCM 录放、LiveKit、AI 语音、媒体资源仲裁和摄像头。默认工程仍使用原有基础组件。参见[接入与资源预算](docs/optional.md#esp32-s3-媒体组件)、[生成媒体工程](docs/product.md#生成媒体工程)和[分阶段验证](docs/testing.md#媒体组件验证)。
+
+- [CoreS3 本地录放](examples/local_audio/main/main.c)无需网络，可用 ESP-IDF 5.5.3 或 6.1。
+- [LiveKit 语音](examples/livekit_voice/main/main.c)使用 ESP-IDF 6.1，构建前从 SDK 根目录运行 `python tools/prepare_livekit.py`。
+- [摄像头与资源冲突](examples/media_session/main/main.c)在本地循环借还 GC0308 帧，不上传画面。
+
 ## 维护与许可
 
 - [版本与迁移](docs/migration.md) · [本地验证](docs/testing.md)

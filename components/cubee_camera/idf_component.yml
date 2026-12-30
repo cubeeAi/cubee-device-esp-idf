@@ -1,0 +1,7 @@
+version: "0.1.0"
+description: "Cubee camera"
+targets: [esp32s3]
+dependencies:
+  idf: ">=5.5.3,<6.2.0"
+  cubee_board:
+    path: "../cubee_board"

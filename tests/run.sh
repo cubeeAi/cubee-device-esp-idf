@@ -47,3 +47,16 @@ cc -std=c11 "${flags[@]}" -Itests/adapter_stubs -Icomponents/cubee_identity/incl
     tests/session.cpp components/cubee_session/src/session.cpp "${objects[@]}" -o "$out/session"
 timeout 30 "$out/session"
 python3 tests/products.py
+# 媒体组件在主机替换板级回调与房间传输，依旧按 C11 编译公共入口。
+media=(-Icomponents/cubee_session/include -Itests/adapter_stubs)
+media_objects=("$out/json.o")
+for name in board audio media_session camera rtc voice; do
+    media+=("-Icomponents/cubee_$name/include")
+    if [[ $name != voice ]]; then
+        cc -std=c11 "${flags[@]}" "${media[@]}" -c "components/cubee_$name/src/$name.c" -o "$out/media_$name.o"
+        media_objects+=("$out/media_$name.o")
+    fi
+done
+g++ -std=c++20 -fno-exceptions -pthread "${flags[@]}" "${media[@]}" tests/media.cpp \
+    components/cubee_voice/src/*.cpp "${media_objects[@]}" -o "$out/media"
+timeout 30 "$out/media"

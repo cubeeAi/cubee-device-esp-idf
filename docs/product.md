@@ -1,6 +1,6 @@
 # 从空目录接入新产品
 
-本页适用于 ESP-IDF 5.5.3，目标为 ESP32-C3、ESP32 或 ESP32-S3。新工程可使用[生成器](../tools/new_product.py)，模板的网络入口见 [main.c](../examples/product/main/main.c)。如果已有 MQTT 客户端并计划继续使用，请参阅[协议核心接入指南](client.md)。
+基础产品以 ESP-IDF 5.5.3 为例，目标为 ESP32-C3、ESP32 或 ESP32-S3。新工程可使用[生成器](../tools/new_product.py)，模板的网络入口见 [main.c](../examples/product/main/main.c)。如果已有 MQTT 客户端并计划继续使用，请参阅[协议核心接入指南](client.md)。
 
 ## 1. 生成工程
 
@@ -18,7 +18,7 @@ idf.py menuconfig
 idf.py build
 ```
 
-在 `Cubee product` 中填写预期的产品标识，或生成时传 `--product-key`。不要传入设备密钥、Wi-Fi 密码或生产凭据。产品标识未填、与出厂值不符或必要字段缺失时，模板保持离线。请把生成工程的 `dependencies.lock` 与工程一起管理。SDK 依赖只引用固定的 Git 标签，工程可独立移动。
+在 `Cubee product` 中填写预期的产品标识，或生成时传 `--product-key`。不要传入设备密钥、Wi-Fi 密码或生产凭据。产品标识未填、与出厂值不符或必要字段缺失时，模板保持离线。请把生成工程的 `dependencies.lock` 与工程一起管理。未选择媒体组件时 SDK 依赖只引用固定的 Git 标签，工程可独立移动。
 
 | 选择 | 工程变化 | 产品还需接入 |
 | --- | --- | --- |
@@ -30,6 +30,34 @@ idf.py build
 | `--with provisioning` | 嵌入式热点配网页面及试连 | 热点开启条件、凭据原子保存及停服 |
 
 `--with` 可同时选择多项。选配组件只加入依赖和所需构建配置，应用显式调用后才运行。默认的[单槽表](../examples/product/partitions.csv)和 [OTA 双槽表](../examples/product/partitions_ota.csv)均用于**新建 4 MiB 产品**。请在首次量产前确定是否保留双槽。已有设备不能直接换表，模板未包含身份烧录、设备刷写或网络迁移。
+
+### 生成媒体工程
+
+媒体选项来自开发分支，尚未包含在 `v0.4.0` 中。生成器会把所选 SDK 源码、传递依赖和许可复制到独立工程，固定目标为 ESP32-S3。构建和搬移工程均不依赖原 SDK 目录。请在干净的 SDK 工作树中生成产品并记录源码提交，更新 SDK 时一并更新这些组件。
+
+```bash
+# 仅引入通用录放和板级接口，产品自行提供驱动。
+python tools/new_product.py ../recorder --with audio
+
+# 在 ESP-IDF 6.1 环境构建语音产品，也可独立选用 rtc。
+python tools/new_product.py ../talker --with voice media_session camera
+cd ../talker
+python tools/prepare_livekit.py
+idf.py build
+```
+
+| `--with` 选项 | 自动加入 | 应用负责 |
+| --- | --- | --- |
+| `board` | 板级接口 | 确定引脚、总线和驱动生命周期 |
+| `audio` | board | 采集与播放调度，按需注入 AEC、VAD |
+| `rtc` | board、LiveKit 媒体栈 | 可信凭证、媒体帧及连接轮询 |
+| `voice` | audio、rtc、board，复用原有 session | 转发响应、启动交互、轮询和退出 |
+| `media_session` | board | 按业务申请资源，转发携带租约的回调 |
+| `camera` | board | 传感器驱动、格式、分辨率和消费者 |
+
+`rtc` 和 `voice` 需要 IDF 6.1，和限定 IDF 5.5.3 的 `net_diag` 同选会在建目录前报错。RTC 模板使用 16 MiB Flash、Quad PSRAM、16 KiB 主任务栈和[专用配置](../profiles/rtc.defaults)，选 OTA 时分配两个 0x7e0000 字节的槽。其他组合沿用 4 MiB 模板。分区表仅适用于新工程，已有设备需单独核对只读身份的偏移、容量和升级布局。
+
+生成器不自动启动硬件、申请房间或下载依赖。语音模板内的准备脚本只导出固定提交的三个库，已具备本地源码时可传 `--repo /path/to/cubee-ai-cores3`。重新检出工程后需重新执行。接入已有工程时，将 `cubee_rtc` 放在项目 `components` 下或加入 `EXTRA_COMPONENT_DIRS`，让 IDF 在解析嵌套依赖前加载它的 `override_path`。仅从 `cubee_voice` 间接导入可能解析到不兼容的注册表版本。示例见 [CMakeLists.txt](../examples/livekit_voice/CMakeLists.txt)。
 
 ## 2. 出厂身份和网络前提
 

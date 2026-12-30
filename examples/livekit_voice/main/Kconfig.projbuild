@@ -1,0 +1,16 @@
+menu "Cubee product"
+    config CUBEE_PRODUCT_KEY
+        string "Expected product key"
+        default ""
+        help
+            Match the product key in factory_nvs. Leave empty to stay offline.
+endmenu
+
+menu "CoreS3 voice"
+    config CUBEE_EXAMPLE_AEC
+        bool "Enable ESP-SR echo cancellation with MIC3 reference"
+        default y
+    config CUBEE_EXAMPLE_VAD
+        bool "Report ESP-SR speech onset"
+        default y
+endmenu

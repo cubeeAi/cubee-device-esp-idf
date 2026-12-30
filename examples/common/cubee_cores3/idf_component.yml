@@ -1,0 +1,4 @@
+dependencies:
+  cubee_board:
+    path: "../../../components/cubee_board"
+  espressif/esp_codec_dev: "==1.6.2"

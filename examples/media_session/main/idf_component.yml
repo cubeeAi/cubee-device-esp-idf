@@ -1,0 +1,6 @@
+dependencies:
+  espressif/esp32-camera: "==2.2.0"
+  cubee_media_session:
+    path: "../../../components/cubee_media_session"
+  cubee_camera:
+    path: "../../../components/cubee_camera"

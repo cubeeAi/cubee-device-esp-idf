@@ -1,0 +1,5 @@
+dependencies:
+  cubee_cores3:
+    path: "../../common/cubee_cores3"
+  cubee_audio:
+    path: "../../../components/cubee_audio"

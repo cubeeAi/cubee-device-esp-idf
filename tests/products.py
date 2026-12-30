@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 root = Path(__file__).resolve().parents[1]
 generator = runpy.run_path(str(root / "tools/new_product.py"))
 create = generator["create"]
-extras = generator["EXTRAS"]
+extras = generator["BASE_EXTRAS"]
 
 with TemporaryDirectory(dir=root / "build") as temp:
     for count in range(len(extras) + 1):
@@ -41,3 +41,29 @@ with TemporaryDirectory(dir=root / "build") as temp:
             raise AssertionError("应拒绝不安全的生成参数")
     assert (out / "main/idf_component.yml").read_text() == manifest
 print("PASS: 32 product profiles, pinned dependencies and no overwrite")
+
+# 开发版组件按需复制，普通工程仍走上面的完整标签回归。
+with TemporaryDirectory(dir=root / "build") as temp:
+    for name, extra in {"board": set(), "audio": set(), "camera": set(), "media_session": set(),
+                        "rtc": set(), "voice": {"audio", "rtc"}}.items():
+        out = Path(temp) / name
+        create(out, "TEST", [name], False)
+        want = {"board", "device", "identity", "session", name} | extra
+        assert {p.name for p in (out / "components").iterdir()} == {"cubee_" + n for n in want}
+        assert ("rtc" in want) == (out / "tools/prepare_livekit.py").exists()
+        assert not (out / "components/cubee_rtc/vendor").exists()
+        assert "esp32s3" in (out / "CMakeLists.txt").read_text()
+        assert ("16MB" in (out / "sdkconfig.defaults").read_text()) == ("rtc" in want)
+    out = Path(temp) / "combined"
+    create(out, "", ["voice", "ota", "camera", "media_session", "provisioning"], True)
+    assert (out / "components/cubee_version").exists()
+    assert (out / "components/cubee_provisioning/cubee_setup.html").is_file()
+    assert "ota_1" in (out / "partitions.csv").read_text()
+    for bad in ("rtc", "voice"):
+        try:
+            create(Path(temp) / "invalid", "", [bad, "net_diag"], False)
+        except ValueError as exc:
+            assert "net_diag" in str(exc)
+        else:
+            raise AssertionError("不兼容的 IDF 版本应在写文件前被拒绝")
+print("PASS: optional media closure, RTC isolation and conflicting IDF versions")

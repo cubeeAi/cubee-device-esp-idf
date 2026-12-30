@@ -1,0 +1,8 @@
+dependencies:
+  cubee_cores3:
+    path: "../../common/cubee_cores3"
+  cubee_voice:
+    path: "../../../components/cubee_voice"
+  cubee_identity:
+    path: "../../../components/cubee_identity"
+  espressif/esp-sr: "==2.4.7"

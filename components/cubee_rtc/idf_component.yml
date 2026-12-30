@@ -1,0 +1,23 @@
+version: "0.1.0"
+description: "Cubee rtc"
+targets: [esp32s3]
+dependencies:
+  idf: ">=6.1.0,<6.2.0"
+  cubee_board:
+    path: "../cubee_board"
+  espressif/esp_audio_codec: "==2.5.0"
+  espressif/esp_audio_effects: "==1.3.0~1"
+  espressif/esp_peer: "==1.5.8"
+  espressif/media_lib_sal: "==0.9.3"
+  espressif/esp_websocket_client: "==1.8.0"
+  livekit/nanopb: "==0.4.9~3"
+  espressif/gmf_audio: "==1.0.1~1"
+  espressif/esp_capture: "==1.0.2"
+  espressif/esp_codec_dev: "==1.6.2"
+  espressif/esp-sr: "==2.4.7"
+  livekit/livekit:
+    override_path: "vendor/eb9b34bdd1524a1f00d42f1430986d26010ab76e/livekit"
+  tempotian/av_render:
+    override_path: "vendor/eb9b34bdd1524a1f00d42f1430986d26010ab76e/av_render"
+  tempotian/media_lib_utils:
+    override_path: "vendor/eb9b34bdd1524a1f00d42f1430986d26010ab76e/media_lib_utils"

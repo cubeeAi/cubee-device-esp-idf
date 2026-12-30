@@ -10,6 +10,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#ifdef CUBEE_PRODUCT_HOOKS
+#include "product_hooks.h"
+#endif
 #include <stdatomic.h>
 #include <sys/time.h>
 #ifdef CONFIG_CUBEE_DEVICE_LOW_LATENCY
@@ -127,12 +130,18 @@ void app_main(void)
         .device_id = identity.device_id, .secret = identity.secret,
         .host = identity.mqtt_host, .port = identity.mqtt_port,
         .clock_ms = clock_ms, .wake = wake,
+#ifdef CUBEE_PRODUCT_HOOKS
+        .on_response = product_response,
+#endif
     };
     if (cubee_session_create(&cfg, &session) != CUBEE_OK) {
         cubee_identity_clear(&identity);
         ESP_LOGE(TAG, "Session configuration rejected");
         return;
     }
+#ifdef CUBEE_PRODUCT_HOOKS
+    product_init(session, identity.device_id, clock_ms);
+#endif
     cubee_device_t *device = cubee_session_device(session);
     // 在这里调用 cubee_device_register_command 注册产品路由，参见 SDK 的 examples/command。
     // 未注册的命令由协议核心明确拒绝，不能假报硬件执行成功。
@@ -154,7 +163,13 @@ void app_main(void)
         service_network();
         int remaining = CUBEE_PENDING + 2 * CUBEE_RECORDS;
         while (remaining && cubee_device_poll(device) == CUBEE_OK) --remaining;
-        if (remaining) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+#ifdef CUBEE_PRODUCT_HOOKS
+        // 选配示例自行安排采集节拍，基础工程保持原来的网络维护周期。
+        unsigned wait_ms = product_tick();
+#else
+        unsigned wait_ms = 200;
+#endif
+        if (remaining) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
         else taskYIELD();
     }
 }

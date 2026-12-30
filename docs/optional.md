@@ -1,6 +1,6 @@
 # 选配组件接入
 
-下列接入步骤以 ESP-IDF 5.5.3 为例，适用于 ESP32、ESP32-C3 和 ESP32-S3。按产品需求在 `main/idf_component.yml` 中声明组件，同一工程使用同一个 Git 标签或提交。新产品可直接[生成独立工程](product.md)。
+基础组件接入步骤以 ESP-IDF 5.5.3 为例，适用于 ESP32、ESP32-C3 和 ESP32-S3。按产品需求在 `main/idf_component.yml` 中声明组件，同一工程使用同一个 Git 标签或提交。新产品可直接[生成独立工程](product.md)。
 
 | 组件 | 何时引入 | 依赖的其他 Cubee 组件 |
 | --- | --- | --- |
@@ -12,6 +12,8 @@
 | [cubee_ota](../components/cubee_ota/include/cubee_ota.h) | 带验签和启动回滚的主固件升级 | cubee_version |
 | [cubee_net_diag](../components/cubee_net_diag/include/cubee_net_diag.h) | 产品已定义 networkRecovered 事件 | 无，纯头文件 |
 | [cubee_provisioning](../components/cubee_provisioning/include/cubee_provisioning.h) | 本地热点配网 | 无 |
+
+ESP32-S3 的[媒体组件](#esp32-s3-媒体组件)按独立的版本和硬件要求选配。
 
 例如已有自己的 MQTT 客户端，只想增加 OTA 和配网时使用以下清单。`cubee_ota` 通过同仓库相对路径解析版本依赖。用组件管理器 2.5.2 校验锁文件中的同一提交。只有版本上报需求时，把第一项的名称与路径末段换成 `cubee_version`，删除第二项即可。
 
@@ -113,3 +115,41 @@ if (body) {
 4. **实时发送。** 连接就绪且控制、告警、OTA 空闲后，使用 `cubee_log_peek` 和 2049 字节输出缓冲。发送后按结果调用 `cubee_log_finish`。单包最多 2048 字节、8 行，每行最多 512 字节。没有更多数据时等待 500 毫秒组包。发送到 `cubee/{deviceId}/log`，QoS 0、非保留。采用 SDK 会话时使用 `CUBEE_CHANNEL_LOG`，在低优先级任务执行。
 5. **恢复补发。** 使用 `cubee_log_replay` 读取原启动记录，只在同一连接与会话本地发送成功后调用 `cubee_log_advance`。-1 保留游标退避，-2 调用 `cubee_log_skip_corrupt` 跳过坏块剩余部分并计损。重启可能重发未结算块。补发单独错峰并共享 `next_send_ms` 额度，按包长维持总计 4 KiB/s，单包突发最多 2 KiB。QoS 0 不确认服务端收件。
 6. **同步。** 使用单一存储任务或存储锁串行访问分区，保持 RAM 锁短小。归档期间不得更换配置或移动固定行，网络调用不得持锁。旧发送任务返回后先核验连接、会话代次，禁止推进新队列。关闭或切换身份后旧块立即逻辑失效，物理空间在轮转时回收。
+
+## ESP32-S3 媒体组件
+
+以下组件均可通过[生成器](product.md#生成媒体工程)选配。板型示例使用 [M5Stack CoreS3](https://docs.m5stack.com/en/core/CoreS3) 的 16 MB Flash、8 MB Quad PSRAM、ES7210、AW88298、FT6336U 与 GC0308。请核对板型，缺少摄像头的变体不能直接运行预览示例。
+
+### 板级与音频
+
+1. 在产品层实现 [cubee_board.h](../components/cubee_board/include/cubee_board.h) 的驱动表，并让表、模式列表和上下文存活至停机。无对应能力的接口置空。查询 `cubee_board_capabilities` 不会启动外设。参考[总线与供电](../examples/common/cores3_bus.c)和[CoreS3 音频](../examples/common/cubee_cores3/cores3.c)。同一物理总线仅初始化一次。GPIO0 是 MCLK，示例使用触摸上升沿。
+2. 清零 [cubee_audio_t](../components/cubee_audio/include/cubee_audio.h)，按需用 `CUBEE_MIC`、`CUBEE_SPEAKER` 或两者启动。业务任务调用 capture、queue 和 play。每次传递 16 kHz 单声道有符号 16 位 PCM，320 点即 20 ms。软件音量为 0～100，静音只影响扬声器。写入失败保留队首。清空只丢弃未交付的缓冲，退出时调用 stop。
+3. 可选 DSP 在采集后先做 AEC，再做 VAD。CoreS3 将 MIC1 与 MIC3 硬件回采同步解交织。语音示例的 [ESP-SR 适配](../examples/livekit_voice/main/processing.c)在 `menuconfig → CoreS3 voice` 独立开关两项能力，每轮释放算法状态。AEC 额外延迟一个算法块，需实测回采时延和音量。普通录放不会引入 LiveKit、摄像头 SDK 或唤醒模型。
+
+### RTC 和语音生命周期
+
+- [cubee_rtc](../components/cubee_rtc/include/cubee_rtc.h) 通过 `cubee_livekit()` 选择后端。按 join、poll、发布与订阅 PCM、收发可靠数据、leave 使用。应用持有硬件，媒体线程只操作有界队列。房间及其回调上下文按轮创建，关闭成功后再释放队列。发布成功表示本地接受。
+- [cubee_voice](../components/cubee_voice/include/cubee_voice.h) 复用已有 `cubee_session_t`。创建时传入同一设备 ID、可信 Unix 毫秒时钟、板级表和后端。将 MQTT `on_response` 转给 `cubee_voice_response`。其他 API 在同一个业务任务执行，事件回调只通知产品，不重入。停止转发后再销毁。
+- 产品完成授权和交互后调用 start。向现有 req 通道发送 QoS 1 的 `startVoiceSession`，请求时间用 Unix 秒。只接受本次 reqId、当前 MQTT 代次、确认态权限、匹配的房间和设备身份、可用的交互能力及未过期的短期凭证。令牌仅驻留内存，禁止打印报文或写入 NVS。不要在客户端保存 LiveKit API Secret。
+- 用单调毫秒驱动 poll。申请最多 10 秒，连接最多 30 秒，凭证剩余不足或等于 5 秒时退出。连接成功后才开麦。半双工播放期间上行送静音。每轮 poll 最多处理四条控制消息、一次采集和一次播放。首播事件表示该次输出的首帧已被播放驱动接收，不代表已测得声学出声。VAD 只通知语音开始。
+- 数据通道沿用 `cubee.voice.control.v1`。检查发送者身份、角色、版本、设备、会话和序号。匹配当前 `output.intent` 的 `output.ended/interrupted` 才清空旧播放。结束请求按发送者和 reqId 缓存八条结果、保留 60 秒。对端重投可重发同一 ACK，发送失败不会执行退出。
+- `session.end` 的 `immediate` 需要 inputMessageId。只有匹配已完成输出段的 `drain` 才接受，否则回 `DRAIN_UNAVAILABLE`。ACK 交给可靠通道后停止采集，至少保留 100 ms 发送窗口。排空检查解码队列和 PCM，并留出距上次提交 200 ms 的尾帧窗口，最多 3 秒。没有硬件 DMA 排空确认，也没有对端二次确认。
+- 手动取消、断线、凭证过期或失败时先撤销请求，再退房、停止媒体回调、释放编解码器和板级通道。清理失败停在 CLOSING，须重试 stop。网络恢复后重新触发 start，生成新请求，不复用旧令牌。
+
+### 多业务与摄像头
+
+[资源仲裁](../components/cubee_media_session/include/cubee_media_session.h)和 MQTT 会话各自独立。一个板级管理器由一个任务串行驱动。唤醒占麦克风，提示音占扬声器，AI 或对讲组合申请两者，预览占摄像头。先用 `cubee_media_acquire` 一次性申请所有位，再打开外设。异步事件带原租约 ID，处理前用 `cubee_media_current` 过滤旧回调。产品按最短租约安排 poll，启动失败或正常退出立即 release。清理回调必须幂等，失败时资源保持占用，使用原 ID 重试释放。
+
+[摄像头](../components/cubee_camera/include/cubee_camera.h)通过 modes 查询格式和分辨率，按 start、take、give、stop 使用。只允许借出一帧，持帧时拒绝停止，票据跨启停递增。可用 `cubee_camera_forward(&camera, cubee_rtc_video, &rtc)` 同步交给具备视频轨的驱动，投递失败也归还。固定的 CoreS3 LiveKit 版本仅有音频轨与数据通道，视频返回 `CUBEE_MEDIA_UNSUPPORTED`。传感器驱动只在预览示例显式接入。RTC 的第三方 esp_capture 会传递引入摄像头和 ESP-SR 包，示例未启用唤醒词。
+
+### 容量与验证边界
+
+| 项目 | 配置或静态数据量 |
+| --- | --- |
+| PCM | 每帧 640 字节，播放队列 6 帧，满时返回 BUSY |
+| LiveKit | 上行 4 帧，下行 6 帧，满时丢当前帧。控制队列 4 包，单包正文最多 1024 字节 |
+| 解码与控制 | 压缩音频 FIFO 8192 字节，驻留上限 200 ms。去重缓存另含请求原文和应答 |
+| 本地录放 | 一秒录音数组 32000 字节 |
+| 摄像头 | QVGA RGB565 单帧 153600 字节，使用一块 PSRAM 帧缓冲 |
+
+以上不含任务栈、TLS、DMA、算法、驱动和分配器开销。实际余量与泄漏检查见[验证记录](testing.md#媒体组件验证)，第三方来源见[许可说明](../THIRD_PARTY_NOTICES.md)。
